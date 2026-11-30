@@ -383,19 +383,34 @@ pub async fn run_get(server: &str, atespace: &str, args: &[String]) -> Result<()
             print_yaml(&task)
         }
         ("workspaces" | "workspace", None) => {
-            let list = client
-                .list_workspaces(req(
-                    api::ListWorkspacesRequest {
-                        atespace: ns,
-                        ..Default::default()
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err("listing workspaces"))?
-                .into_inner()
-                .workspaces;
-            let mut rows = vec![cells(&["NAME", "ATESPACE", "GIT-REPOS", "MCP-SERVERS"])];
+            let mut list = Vec::new();
+            let mut page_token = String::new();
+            loop {
+                let resp = client
+                    .list_workspaces(req(
+                        api::ListWorkspacesRequest {
+                            atespace: ns.clone(),
+                            page_size: 0,
+                            page_token: page_token.clone(),
+                        },
+                        t,
+                    ))
+                    .await
+                    .map_err(status_err("listing workspaces"))?
+                    .into_inner();
+                list.extend(resp.workspaces);
+                if resp.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = resp.next_page_token;
+            }
+            let mut rows = vec![cells(&[
+                "NAME",
+                "ATESPACE",
+                "PHASE",
+                "GIT-REPOS",
+                "MCP-SERVERS",
+            ])];
             rows.extend(list.iter().map(crate::describe::workspace_row));
             print!("{}", table(&rows, 3));
             Ok(())
@@ -415,12 +430,27 @@ pub async fn run_get(server: &str, atespace: &str, args: &[String]) -> Result<()
             print_yaml(&ws)
         }
         ("gateways" | "gateway", None) => {
-            let list = client
-                .list_gateways(req(api::ListGatewaysRequest { atespace: ns }, t))
-                .await
-                .map_err(status_err("listing gateways"))?
-                .into_inner()
-                .gateways;
+            let mut list = Vec::new();
+            let mut page_token = String::new();
+            loop {
+                let resp = client
+                    .list_gateways(req(
+                        api::ListGatewaysRequest {
+                            atespace: ns.clone(),
+                            page_size: 0,
+                            page_token: page_token.clone(),
+                        },
+                        t,
+                    ))
+                    .await
+                    .map_err(status_err("listing gateways"))?
+                    .into_inner();
+                list.extend(resp.gateways);
+                if resp.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = resp.next_page_token;
+            }
             let mut rows = vec![cells(&["NAME", "ATESPACE", "EGRESS-RULES"])];
             for gw in &list {
                 let rules = gw.spec.as_ref().map_or(0, |s| s.egress.len());
@@ -445,12 +475,27 @@ pub async fn run_get(server: &str, atespace: &str, args: &[String]) -> Result<()
             print_yaml(&gw)
         }
         ("models" | "model", None) => {
-            let list = client
-                .list_models(req(api::ListModelsRequest { atespace: ns }, t))
-                .await
-                .map_err(status_err("listing models"))?
-                .into_inner()
-                .models;
+            let mut list = Vec::new();
+            let mut page_token = String::new();
+            loop {
+                let resp = client
+                    .list_models(req(
+                        api::ListModelsRequest {
+                            atespace: ns.clone(),
+                            page_size: 0,
+                            page_token: page_token.clone(),
+                        },
+                        t,
+                    ))
+                    .await
+                    .map_err(status_err("listing models"))?
+                    .into_inner();
+                list.extend(resp.models);
+                if resp.next_page_token.is_empty() {
+                    break;
+                }
+                page_token = resp.next_page_token;
+            }
             let mut rows = vec![cells(&["NAME", "ATESPACE", "PROVIDER", "MODEL"])];
             for m in &list {
                 let (provider, model) =
@@ -724,32 +769,92 @@ pub async fn run_resume(server: &str, atespace: &str, args: &[String]) -> Result
     Ok(())
 }
 
-pub fn run_context(kube_context: &str) {
-    let ctx = match tunnel::current_context(kube_context) {
-        Ok(c) if !c.is_empty() => c,
-        _ => {
+/// Lists the Kubernetes contexts and their tunnels, or switches the active
+/// context when a name is given.
+pub fn run_context(kube_context: &str, args: &[String]) -> Result<(), Error> {
+    if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage:\n  rax ctx              List Kubernetes contexts and active AX tunnel status\n  rax ctx <name>       Switch active Kubernetes context in kubeconfig"
+        );
+        return Ok(());
+    }
+    if args.len() > 1 {
+        return Err("too many arguments (usage: rax ctx [context-name])".into());
+    }
+    if let Some(name) = args.first() {
+        let out = std::process::Command::new("kubectl")
+            .args(["config", "use-context", name])
+            .output()
+            .map_err(|e| format!("kubectl config use-context: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "kubectl config use-context {name}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        println!("Switched to context {name:?}.");
+        return Ok(());
+    }
+    let contexts = tunnel::list_contexts();
+    if contexts.is_empty() {
+        let ctx = tunnel::current_context(kube_context).unwrap_or_default();
+        if ctx.is_empty() {
             println!("No active Kubernetes context detected.");
             println!("Fallback server: http://localhost:8080 (or set $AX_SERVER / --server)");
-            return;
+        } else {
+            println!("Active Kubernetes Context: {ctx}");
+            if let Ok(t) = tunnel::get_tunnel(&ctx) {
+                let status = if tunnel::is_tunnel_healthy(t.port) {
+                    "Healthy"
+                } else {
+                    "Stale / Not responding"
+                };
+                println!(
+                    "AX Tunnel:                 http://127.0.0.1:{} -> {}/svc/{}:8080 (PID: {}, {status})",
+                    t.port, t.namespace, t.service, t.pid
+                );
+            } else {
+                println!(
+                    "AX Tunnel:                 No background tunnel running (will auto-connect on next command)"
+                );
+            }
         }
-    };
-    println!("Active Kubernetes Context: {ctx}");
-    match tunnel::get_tunnel(&ctx) {
-        Ok(t) => {
+        return Ok(());
+    }
+    let tunnels = tunnel::list_tunnels().unwrap_or_default();
+    let mut rows = vec![vec![
+        "CURRENT".to_owned(),
+        "NAME".into(),
+        "AX TUNNEL".into(),
+    ]];
+    for (name, current) in contexts {
+        let mut descs = Vec::new();
+        for t in &tunnels {
+            if t.context != name {
+                continue;
+            }
             let status = if tunnel::is_tunnel_healthy(t.port) {
                 "Healthy"
             } else {
-                "Stale / Not responding"
+                "Stale"
             };
-            println!(
-                "AX Tunnel:                 http://127.0.0.1:{} -> {}/svc/{}:8080 (PID: {}, {status})",
-                t.port, t.namespace, t.service, t.pid
-            );
+            descs.push(format!(
+                "127.0.0.1:{} -> {}/{} ({status})",
+                t.port, t.namespace, t.service
+            ));
         }
-        Err(_) => println!(
-            "AX Tunnel:                 No background tunnel running (will auto-connect on next command)"
-        ),
+        rows.push(vec![
+            if current { "*".into() } else { String::new() },
+            name,
+            if descs.is_empty() {
+                "-".into()
+            } else {
+                descs.join(", ")
+            },
+        ]);
     }
+    print!("{}", table(&rows, 3));
+    Ok(())
 }
 
 pub fn run_tunnel(args: &[String]) -> Result<(), Error> {
@@ -935,9 +1040,9 @@ pub async fn run_ssh(
     let Some(status) = &task.status else {
         return Err(format!("task {task_name:?} has no status available"));
     };
-    if status.state() != api::TaskState::Working {
+    if status.state() != api::TaskState::Running {
         return Err(format!(
-            "task {task_name:?} is in state {:?} (must be Working to ssh)",
+            "task {task_name:?} is in state {:?} (must be Running to ssh)",
             format_task_state(&task)
         ));
     }
@@ -1062,5 +1167,429 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         tx.send(()).await.unwrap();
         assert_eq!(out.recv().await, Some(Signal::Int));
+    }
+}
+
+pub const PROMOTE_USAGE: &str = r#"Usage:
+  rax promote task <name> --to <context> [flags]
+
+Promote an existing Task and its bound Workspace and Gateway to a target cluster.
+
+The global flags select the source cluster, which is only read unless
+--suspend-source is set. On the target, a Gateway that already exists is reused
+as it is, a Workspace that already exists must have the same spec, and the Task
+is created and resumed. The sandbox's files and the Secrets a Gateway names are
+not copied.
+
+Flags:
+  --to string             Target Kubernetes context (required unless --to-server is set)
+  --to-server string      Target AX server address, used instead of --to
+  --to-namespace string   Kubernetes namespace where AX runs on the target (default: "ax-system")
+  --to-atespace string    Target atespace (default: the atespace of the Task)
+  --replace               Delete an existing Task of the same name on the target before creating
+  --suspend-source        Suspend the Task on the source before the target resumes it
+  --no-resume             Create the Task on the target without resuming it
+  --preflight-only        Check the source and the target without changing the target"#;
+
+#[derive(Debug, Default)]
+pub struct PromoteArgs {
+    pub task: String,
+    pub to: String,
+    pub to_server: String,
+    pub to_namespace: String,
+    pub to_atespace: String,
+    pub replace: bool,
+    pub suspend_source: bool,
+    pub no_resume: bool,
+    pub preflight_only: bool,
+    pub help: bool,
+}
+
+pub fn parse_promote_args(args: &[String]) -> Result<PromoteArgs, Error> {
+    let mut out = PromoteArgs::default();
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let mut value = |target: &mut String| -> Result<(), Error> {
+            if i + 1 < args.len() {
+                *target = args[i + 1].clone();
+                i += 1;
+                Ok(())
+            } else {
+                Err(format!("{arg} requires a value"))
+            }
+        };
+        match arg {
+            "-h" | "--help" => out.help = true,
+            "--replace" => out.replace = true,
+            "--suspend-source" => out.suspend_source = true,
+            "--no-resume" => out.no_resume = true,
+            "--preflight-only" => out.preflight_only = true,
+            "--to" => value(&mut out.to)?,
+            "--to-server" => value(&mut out.to_server)?,
+            "--to-namespace" => value(&mut out.to_namespace)?,
+            "--to-atespace" => value(&mut out.to_atespace)?,
+            _ if arg.starts_with("--to=") => out.to = arg["--to=".len()..].into(),
+            _ if arg.starts_with("--to-server=") => {
+                out.to_server = arg["--to-server=".len()..].into()
+            }
+            _ if arg.starts_with("--to-namespace=") => {
+                out.to_namespace = arg["--to-namespace=".len()..].into()
+            }
+            _ if arg.starts_with("--to-atespace=") => {
+                out.to_atespace = arg["--to-atespace=".len()..].into()
+            }
+            _ if arg.starts_with('-') => return Err(format!("unknown flag {arg:?}")),
+            _ => names.push(arg.to_owned()),
+        }
+        i += 1;
+    }
+    if out.help {
+        return Ok(out);
+    }
+    if names.len() == 2 && names[0] == "task" {
+        names.remove(0);
+    }
+    if names.len() != 1 {
+        return Err(format!("expected one task name, got {}", names.len()));
+    }
+    out.task = names.remove(0);
+    if out.to.is_empty() && out.to_server.is_empty() {
+        return Err("missing --to <context>".into());
+    }
+    Ok(out)
+}
+
+fn promote_meta(meta: Option<ObjectMeta>, atespace: &str) -> Option<ObjectMeta> {
+    let meta = meta.unwrap_or_default();
+    Some(ObjectMeta {
+        name: meta.name,
+        atespace: atespace.into(),
+        labels: meta.labels,
+        owner: meta.owner,
+        ..Default::default()
+    })
+}
+
+fn credential_uris(gw: &Gateway) -> Vec<String> {
+    gw.spec
+        .as_ref()
+        .map(|s| s.egress.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|r| {
+            let mut uris = Vec::new();
+            if let Some(e) = r.https.as_ref().and_then(|r| r.effects.as_ref()) {
+                uris.extend(e.replace_headers.iter().map(|h| h.credential_uri.clone()));
+            }
+            if let Some(e) = r.http.as_ref().and_then(|r| r.effects.as_ref()) {
+                uris.extend(e.replace_headers.iter().map(|h| h.credential_uri.clone()));
+            }
+            uris
+        })
+        .collect()
+}
+
+/// Copies a task, and the gateway and workspace it binds, from the source to
+/// the target and resumes it there.
+pub async fn run_promote(
+    source_server: &str,
+    atespace: &str,
+    _kube_context: &str,
+    _namespace: &str,
+    args: &[String],
+) -> Result<(), Error> {
+    let flags = parse_promote_args(args)?;
+    if flags.help {
+        println!("{PROMOTE_USAGE}");
+        return Ok(());
+    }
+    let name = flags.task.clone();
+    let target_atespace = if flags.to_atespace.is_empty() {
+        atespace.to_owned()
+    } else {
+        flags.to_atespace.clone()
+    };
+    let target_url = if !flags.to_server.is_empty() {
+        flags.to_server.clone()
+    } else {
+        tunnel::ensure_server_url(tunnel::Options {
+            context: flags.to.clone(),
+            namespace: flags.to_namespace.clone(),
+            ..Default::default()
+        })?
+    };
+    let source = client(source_server)?;
+    let target = client(&target_url)?;
+    let timeout = LIFECYCLE_RPC_TIMEOUT * 2;
+
+    let task = source
+        .clone()
+        .get_task(req(
+            api::GetTaskRequest {
+                atespace: atespace.into(),
+                name: name.clone(),
+            },
+            Duration::from_secs(10),
+        ))
+        .await
+        .map_err(status_err(&format!("getting task {name:?}")))?
+        .into_inner();
+
+    let task_gateway = task
+        .spec
+        .as_ref()
+        .and_then(|s| s.gateway.as_ref())
+        .map(|g| g.name.clone())
+        .unwrap_or_default();
+
+    enum Step {
+        Gateway(Gateway, &'static str, Option<String>),
+        Workspace(Workspace, &'static str, bool),
+        Task(Task, &'static str),
+        SuspendSource,
+        Resume,
+    }
+    let mut steps = Vec::new();
+
+    if !task_gateway.is_empty() {
+        // Borrow rules: the closure above borrows target; use a local helper.
+        let existing = pollster_get_gateway(&target, &target_atespace, &task_gateway).await?;
+        match existing {
+            Some(_) => steps.push(Step::Gateway(Gateway::default(), "reused", None)),
+            None => {
+                let mut gw = source
+                    .clone()
+                    .get_gateway(api::GetGatewayRequest {
+                        atespace: atespace.into(),
+                        name: task_gateway.clone(),
+                    })
+                    .await
+                    .map_err(status_err(&format!("getting gateway {task_gateway:?}")))?
+                    .into_inner();
+                let note = {
+                    let uris = credential_uris(&gw);
+                    (!uris.is_empty()).then(|| {
+                        format!(
+                            "Note: the target must provide the credentials that gateway {task_gateway} injects: {}",
+                            uris.join(", ")
+                        )
+                    })
+                };
+                gw.metadata = promote_meta(gw.metadata, &target_atespace);
+                steps.push(Step::Gateway(gw, "created", note));
+            }
+        }
+    }
+
+    let ws_name = task
+        .spec
+        .as_ref()
+        .and_then(|s| s.workspace.as_ref())
+        .map(|w| w.name.clone())
+        .unwrap_or_default();
+    if !ws_name.is_empty() {
+        let ws = source
+            .clone()
+            .get_workspace(api::GetWorkspaceRequest {
+                atespace: atespace.into(),
+                name: ws_name.clone(),
+            })
+            .await
+            .map_err(status_err(&format!("getting workspace {ws_name:?}")))?
+            .into_inner();
+        let existing = match target
+            .clone()
+            .get_workspace(api::GetWorkspaceRequest {
+                atespace: target_atespace.clone(),
+                name: ws_name.clone(),
+            })
+            .await
+        {
+            Ok(ws) => Some(ws.into_inner()),
+            Err(e) if e.code() == Code::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "getting workspace {ws_name:?} on the target: {}",
+                    go_status(&e)
+                ));
+            }
+        };
+        let outcome = match &existing {
+            None => "created",
+            Some(existing) if existing.spec == ws.spec => "unchanged",
+            Some(_) => {
+                return Err(format!(
+                    "workspace {target_atespace}/{ws_name} on the target has a different spec, and workspaces are immutable"
+                ));
+            }
+        };
+        let mut ws = ws;
+        ws.metadata = promote_meta(ws.metadata, &target_atespace);
+        ws.status = None;
+        steps.push(Step::Workspace(ws, outcome, existing.is_none()));
+    }
+
+    let existing = match target
+        .clone()
+        .get_task(api::GetTaskRequest {
+            atespace: target_atespace.clone(),
+            name: name.clone(),
+        })
+        .await
+    {
+        Ok(t) => Some(t.into_inner()),
+        Err(e) if e.code() == Code::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "getting task {name:?} on the target: {}",
+                go_status(&e)
+            ));
+        }
+    };
+    let outcome = match &existing {
+        None => "created",
+        Some(existing)
+            if existing.metadata.as_ref().map(|m| &m.uid)
+                == task.metadata.as_ref().map(|m| &m.uid) =>
+        {
+            return Err(format!(
+                "source and target must differ: task {target_atespace}/{name} on the target is the task being promoted"
+            ));
+        }
+        Some(_) if !flags.replace => {
+            return Err(format!(
+                "task {target_atespace}/{name} already exists on target; pass --replace to recreate it"
+            ));
+        }
+        Some(_) => "replaced",
+    };
+    let mut task = task;
+    task.metadata = promote_meta(task.metadata, &target_atespace);
+    task.status = None;
+    steps.push(Step::Task(task, outcome));
+    if flags.suspend_source {
+        steps.push(Step::SuspendSource);
+    }
+    if !flags.no_resume {
+        steps.push(Step::Resume);
+    }
+
+    for step in steps {
+        match step {
+            Step::Gateway(gw, outcome, note) => {
+                let name = match gw.metadata.as_ref() {
+                    Some(meta) => format!("gateway.ax.io/{}", meta.name),
+                    None => format!("gateway.ax.io/{task_gateway}"),
+                };
+                if !flags.preflight_only && outcome == "created" {
+                    target
+                        .clone()
+                        .create_gateway(api::CreateGatewayRequest { gateway: Some(gw) })
+                        .await
+                        .map_err(status_err(&format!("{name} on the target")))?;
+                }
+                println!("{name} {outcome}");
+                if let Some(note) = note {
+                    eprintln!("{note}");
+                }
+            }
+            Step::Workspace(ws, outcome, create) => {
+                let ws_name = ws
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+                if !flags.preflight_only {
+                    target
+                        .clone()
+                        .create_workspace(api::CreateWorkspaceRequest {
+                            workspace: Some(ws),
+                        })
+                        .await
+                        .map_err(status_err(&format!(
+                            "workspace.ax.io/{ws_name} on the target"
+                        )))?;
+                }
+                let _ = create;
+                println!("workspace.ax.io/{ws_name} {outcome}");
+            }
+            Step::Task(task, outcome) => {
+                if !flags.preflight_only {
+                    if outcome == "replaced" {
+                        target
+                            .clone()
+                            .delete_task(api::DeleteTaskRequest {
+                                atespace: target_atespace.clone(),
+                                name: name.clone(),
+                            })
+                            .await
+                            .map_err(status_err(&format!("task.ax.io/{name} on the target")))?;
+                    }
+                    target
+                        .clone()
+                        .create_task(req(api::CreateTaskRequest { task: Some(task) }, timeout))
+                        .await
+                        .map_err(status_err(&format!("task.ax.io/{name} on the target")))?;
+                }
+                println!("task.ax.io/{name} {outcome}");
+            }
+            Step::SuspendSource => {
+                if !flags.preflight_only {
+                    source
+                        .clone()
+                        .suspend_task(req(
+                            api::SuspendTaskRequest {
+                                atespace: atespace.into(),
+                                name: name.clone(),
+                            },
+                            timeout,
+                        ))
+                        .await
+                        .map_err(status_err(&format!("task.ax.io/{name} on the source")))?;
+                }
+                println!("task.ax.io/{name} suspended on the source");
+            }
+            Step::Resume => {
+                if !flags.preflight_only {
+                    target
+                        .clone()
+                        .resume_task(req(
+                            api::ResumeTaskRequest {
+                                atespace: target_atespace.clone(),
+                                name: name.clone(),
+                            },
+                            timeout,
+                        ))
+                        .await
+                        .map_err(status_err(&format!("task.ax.io/{name} on the target")))?;
+                }
+                println!("task.ax.io/{name} resumed");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn pollster_get_gateway(
+    client: &AxConn,
+    atespace: &str,
+    name: &str,
+) -> Result<Option<Gateway>, Error> {
+    match client
+        .clone()
+        .get_gateway(api::GetGatewayRequest {
+            atespace: atespace.into(),
+            name: name.into(),
+        })
+        .await
+    {
+        Ok(gw) => Ok(Some(gw.into_inner())),
+        Err(e) if e.code() == Code::NotFound => Ok(None),
+        Err(e) => Err(format!(
+            "getting gateway {name:?} on the target: {}",
+            go_status(&e)
+        )),
     }
 }

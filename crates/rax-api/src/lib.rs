@@ -36,22 +36,13 @@ pub mod substrate {
     }
 }
 
-pub mod google {
-    //! googleapis' `google.rpc.Status`, which a task's outcome carries.
-    pub mod rpc {
-        #![allow(clippy::all)]
-        include!(concat!(env!("OUT_DIR"), "/substrate/google.rpc.rs"));
-        include!(concat!(env!("OUT_DIR"), "/substrate/google.rpc.serde.rs"));
-    }
-}
-
 pub use resources::{
     MAX_CPU_LIMIT_CORES, parse_cpu_millicores, parse_memory_bytes, validate_resources,
 };
 pub use validate::{
     DEFAULT_WORKSPACE_PATH, MAX_ENV_VALUE_SIZE, MAX_NAME_LENGTH, MAX_TASK_CONFIG_SIZE,
-    MAX_TASK_YAML_SIZE, ValidationError, validate_gateway, validate_model, validate_name,
-    validate_object_meta, validate_task, validate_task_config, validate_task_size,
+    MAX_TASK_YAML_SIZE, ValidationError, profile_names_image, validate_gateway, validate_model,
+    validate_name, validate_object_meta, validate_task, validate_task_config, validate_task_size,
     validate_workspace,
 };
 pub use yaml::{
@@ -64,22 +55,38 @@ pub const KIND_WORKSPACE: &str = "Workspace";
 pub const KIND_MODEL: &str = "Model";
 pub const KIND_GATEWAY: &str = "Gateway";
 
-pub const DEFAULT_TASK_IMAGE: &str = "gcr.io/ax-substrate/ate-images/ax-task-runner";
 pub const DEFAULT_SYSTEM_NAMESPACE: &str = "ax-system";
 
 pub const DEFAULT_ATESPACE: &str = "default";
+
+/// The default page size a List RPC returns, and the largest it accepts.
+pub const DEFAULT_PAGE_SIZE: i32 = 50;
+pub const MAX_PAGE_SIZE: i32 = 1000;
 
 /// The file in a task's sandbox that holds the CA certificates to trust for
 /// outbound TLS, including the egress gateway's.
 pub const EGRESS_TRUST_BUNDLE_PATH: &str = "/run/ate/egress-trust-bundle/trust-bundle.pem";
 
-/// Reports whether `state` is one of the control plane's own stored task
-/// states (queued for provisioning or retry, or terminal) rather than one
-/// read from the task's actor on Agent Substrate. Only these are stored.
-pub fn is_ax_task_state(state: v1alpha1::TaskState) -> bool {
-    use v1alpha1::TaskState as S;
-    matches!(state, S::Queued | S::Completed | S::Failed | S::Cancelled)
-}
+/// Where a runner volume image is mounted read-only in a task's container when
+/// the server is configured with one; the container then runs
+/// `RUNNER_MOUNT_PATH/rax-runner`. It is not `/ax`, because the runner writes
+/// its own state there.
+pub const RUNNER_MOUNT_PATH: &str = "/opt/ax";
+
+/// The port on which the runner serves its control endpoints.
+pub const RUNNER_PORT: u16 = 80;
+
+/// Takes a Workspace as YAML and runs its `spec.setup`. It is how a temporary
+/// workspace setup actor is told what to prepare.
+pub const RUNNER_SETUP_PATH: &str = "/runner/v1alpha1/setup";
+
+/// Takes a Task as YAML, followed by its bound Workspace as a second YAML
+/// document when it binds one, and runs the task.
+pub const RUNNER_TASK_PATH: &str = "/runner/v1alpha1/task";
+
+/// Prefixes temporary Workspace setup actor names so the runner's control
+/// server routes their claims to the setup handler rather than to a task.
+pub const SETUP_ACTOR_PREFIX: &str = "ax-ws-setup-";
 
 /// A task's state as the CLI shows it. A task whose deletion is in progress
 /// (metadata.deleteTime set) is "Terminating".
@@ -94,15 +101,13 @@ pub fn format_task_state(task: &v1alpha1::Task) -> &'static str {
     }
     let state = task.status.as_ref().map_or(S::Unspecified, |s| s.state());
     match state {
-        S::Idle => "Idle",
-        S::Working => "Working",
-        S::RequiresAction => "RequiresAction",
-        S::Completed => "Completed",
-        S::Failed => "Failed",
-        S::Cancelled => "Cancelled",
-        S::Queued => "Queued",
-        S::Suspended => "Suspended",
+        S::Resuming => "Resuming",
+        S::Running => "Running",
         S::Suspending => "Suspending",
+        S::Suspended => "Suspended",
+        S::Crashed => "Crashed",
+        S::Deleting => "Deleting",
+        S::Reverting => "Reverting",
         S::Unspecified => reason::UNKNOWN,
     }
 }
@@ -117,12 +122,16 @@ pub mod condition {
 
 /// Condition reasons reported on Ready and WorkspaceReady conditions.
 pub mod reason {
+    // Workspace lifecycle.
+    pub const PREPARING: &str = "Preparing";
+    pub const SNAPSHOT_READY: &str = "SnapshotReady";
+    pub const SETUP_FAILED: &str = "SetupFailed";
+    pub const SNAPSHOT_TAG_FAILED: &str = "SnapshotTagFailed";
+
     pub const TASK_RUNNING: &str = "TaskRunning";
     pub const WORKSPACE_INITIALIZING: &str = "WorkspaceInitializing";
-    pub const SUBSTRATE_UNAVAILABLE: &str = "SubstrateUnavailable";
     pub const ACTOR_NOT_FOUND: &str = "ActorNotFound";
     pub const ATESPACE_CREATION_FAILED: &str = "AtespaceCreationFailed";
-    pub const INVALID_RESOURCES: &str = "InvalidResources";
     pub const TEMPLATE_CREATION_FAILED: &str = "TemplateCreationFailed";
     pub const ACTOR_CREATION_FAILED: &str = "ActorCreationFailed";
     pub const GATEWAY_BINDING_FAILED: &str = "GatewayBindingFailed";
@@ -131,7 +140,7 @@ pub mod reason {
     pub const RESUMING: &str = "Resuming";
     pub const SUSPENDING: &str = "Suspending";
     pub const SUSPENDED: &str = "Suspended";
-    pub const FAILED: &str = "Failed";
+    pub const SANDBOX_CRASHED: &str = "SandboxCrashed";
     pub const TERMINATING: &str = "Terminating";
     pub const UNKNOWN: &str = "Unknown";
     pub const SETUP_COMPLETE: &str = "SetupComplete";

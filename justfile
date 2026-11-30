@@ -28,9 +28,13 @@ proto-lint:
 image tag="rax-server:local":
     docker build -f Dockerfile.server -t {{tag}} .
 
-# Build the task-runner image, a drop-in for AX's ax-task-runner image.
+# Build the task-runner image, a drop-in for AX's ax-runner image.
 runner-image tag="rax-task-runner:local":
     docker build -f Dockerfile.task-runner -t {{tag}} .
+
+# Build the runner volume image that --runner-volume-image mounts into tasks.
+runner-volume-image tag="rax-runner-volume:local":
+    docker build -f Dockerfile.runner-volume -t {{tag}} .
 
 # Build the Claude Code task image on top of the task-runner image (AX's `make build-claude-code-image`). Pin a Claude Code release with CLAUDE_CODE_VERSION.
 claude-code-image tag="rax-claude-code:local": (runner-image)

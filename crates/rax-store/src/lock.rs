@@ -1,4 +1,4 @@
-//! Exclusive locks per resource kind, atespace and name.
+//! Shared and exclusive locks per resource kind, atespace and name.
 //!
 //! When the server runs with more than one replica, every replica must use a
 //! [`Locker`] backed by the same shared system, such as
@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 
 use crate::{Result, default_atespace};
 
@@ -22,9 +22,13 @@ pub fn lock_key(kind: &str, atespace: &str, name: &str) -> String {
 
 #[async_trait]
 pub trait Locker: Send + Sync {
-    /// Acquires an exclusive lock for the resource, waiting until it is free.
-    /// Dropping the returned future stops waiting.
+    /// Acquires an exclusive lock for the resource, waiting until no other
+    /// shared or exclusive lock is held on it. Dropping the returned future
+    /// stops waiting.
     async fn lock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard>;
+    /// Acquires a shared lock for the resource. Any number of shared holders
+    /// may coexist; an exclusive waiter waits until all of them release.
+    async fn rlock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard>;
 }
 
 pub(crate) type ReleaseFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -61,9 +65,9 @@ impl Drop for LockGuard {
     }
 }
 
-type Entries = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+type Entries = Arc<Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>>;
 
-/// An in-memory keyed mutex for tests and single-process runs.
+/// An in-memory keyed read/write lock for tests and single-process runs.
 #[derive(Default)]
 pub struct MemoryLocker {
     entries: Entries,
@@ -80,18 +84,17 @@ impl MemoryLocker {
     }
 }
 
-/// A reference to one key's mutex. Dropping the last reference outside the
-/// map removes the key, so the map only holds keys that are locked or waited
-/// on.
+/// A reference to one key's lock. Dropping the last reference outside the map
+/// removes the key, so the map only holds keys that are locked or waited on.
 struct EntryRef {
     entries: Entries,
     key: String,
-    mutex: Option<Arc<tokio::sync::Mutex<()>>>,
+    lock: Option<Arc<tokio::sync::RwLock<()>>>,
 }
 
 impl Drop for EntryRef {
     fn drop(&mut self) {
-        drop(self.mutex.take());
+        drop(self.lock.take());
         let mut entries = self.entries.lock().unwrap();
         if entries
             .get(&self.key)
@@ -102,11 +105,36 @@ impl Drop for EntryRef {
     }
 }
 
+#[allow(dead_code)] // The guards unlock when dropped.
+enum OwnedGuard {
+    Shared(OwnedRwLockReadGuard<()>),
+    Exclusive(OwnedRwLockWriteGuard<()>),
+}
+
 #[async_trait]
 impl Locker for MemoryLocker {
     async fn lock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard> {
+        let (lock, entry) = self.entry(kind, atespace, name);
+        let guard = OwnedGuard::Exclusive(lock.write_owned().await);
+        Ok(guard_into_lock(guard, entry))
+    }
+
+    async fn rlock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard> {
+        let (lock, entry) = self.entry(kind, atespace, name);
+        let guard = OwnedGuard::Shared(lock.read_owned().await);
+        Ok(guard_into_lock(guard, entry))
+    }
+}
+
+impl MemoryLocker {
+    fn entry(
+        &self,
+        kind: &str,
+        atespace: &str,
+        name: &str,
+    ) -> (Arc<tokio::sync::RwLock<()>>, EntryRef) {
         let key = lock_key(kind, atespace, name);
-        let mutex = self
+        let lock = self
             .entries
             .lock()
             .unwrap()
@@ -116,16 +144,19 @@ impl Locker for MemoryLocker {
         let entry = EntryRef {
             entries: self.entries.clone(),
             key,
-            mutex: Some(mutex.clone()),
+            lock: Some(lock.clone()),
         };
-        let guard: OwnedMutexGuard<()> = mutex.lock_owned().await;
-        Ok(LockGuard::new(move || {
-            // Unlock first, then let go of the entry.
-            drop(guard);
-            drop(entry);
-            Box::pin(async {})
-        }))
+        (lock, entry)
     }
+}
+
+fn guard_into_lock(guard: OwnedGuard, entry: EntryRef) -> LockGuard {
+    LockGuard::new(move || {
+        // Unlock first, then let go of the entry.
+        drop(guard);
+        drop(entry);
+        Box::pin(async {})
+    })
 }
 
 #[cfg(test)]
@@ -160,6 +191,38 @@ mod tests {
             "more than one holder at a time"
         );
         assert_eq!(locker.len(), 0, "released keys must be removed");
+    }
+
+    #[tokio::test]
+    async fn shared_locks_coexist_and_block_exclusive() {
+        let locker = Arc::new(MemoryLocker::new());
+        let first = locker.rlock("workspace", "default", "ws").await.unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_secs(1),
+            locker.rlock("workspace", "default", "ws"),
+        )
+        .await
+        .expect("a second shared lock must not wait")
+        .unwrap();
+        let exclusive = tokio::time::timeout(
+            Duration::from_millis(20),
+            locker.lock("workspace", "default", "ws"),
+        )
+        .await;
+        assert!(
+            exclusive.is_err(),
+            "an exclusive lock must wait for readers"
+        );
+        first.release().await;
+        second.release().await;
+        let exclusive = tokio::time::timeout(
+            Duration::from_secs(1),
+            locker.lock("workspace", "default", "ws"),
+        )
+        .await
+        .expect("the exclusive lock must run once the readers leave")
+        .unwrap();
+        exclusive.release().await;
     }
 
     #[tokio::test]

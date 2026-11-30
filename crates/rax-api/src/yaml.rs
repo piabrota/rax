@@ -244,7 +244,7 @@ mod tests {
                             memory: "1Gi".into(),
                         }),
                     }),
-                    ate_actor_template: String::new(),
+                    ate_template: None,
                 }),
                 commands: vec!["sh".into(), "-c".into(), "true".into()],
                 env: vec![EnvVar {
@@ -258,19 +258,7 @@ mod tests {
                 debug: true,
                 config: None,
                 goal: Some(Goal {
-                    spec: "Run verification suite".into(),
-                }),
-                retry: Some(RetryConfig {
-                    max_retries: 2,
-                    initial_backoff: Some(pbjson_types::Duration {
-                        seconds: 30,
-                        nanos: 0,
-                    }),
-                    max_backoff: Some(pbjson_types::Duration {
-                        seconds: 300,
-                        nanos: 0,
-                    }),
-                    backoff_multiplier: 2.0,
+                    text: "Run verification suite".into(),
                 }),
                 gateway: Some(GatewayRef { name: "gw".into() }),
                 session_id: "sess-123".into(),
@@ -284,28 +272,13 @@ mod tests {
                     message: "ok".into(),
                     update_time: Some(ts("2026-09-19T12:05:00Z")),
                 }],
-                state: TaskState::Working.into(),
-                status_detail: Some(StatusDetail {
-                    reason: TaskStatusReason::SandboxCrashed.into(),
-                    detail: "OOMKilled".into(),
+                state: TaskState::Running.into(),
+                ate_template: Some(ObjectRef {
+                    name: "ax-3f9c1a2b5d7e9f01".into(),
+                    atespace: "default".into(),
                 }),
-                outcome: Some(TaskOutcome {
-                    result: TaskResult::Succeeded.into(),
-                    status: Some(crate::google::rpc::Status {
-                        code: 0,
-                        message: "done".into(),
-                        details: vec![],
-                    }),
-                    exit_code: 0,
-                    output: "all checks passed".into(),
-                    structured_output: Some(st(json!({"passed": true}))),
-                }),
-                attempt: 1,
-                ate_actor_template: "ax-3f9c1a2b5d7e9f01".into(),
-                generation: 3,
                 resolved_argv: vec!["sh".into(), "-c".into(), "true".into()],
-                previous_failure: "exit status 1".into(),
-                actor_uid: String::new(),
+                actor_uid: "uid-1".into(),
             }),
         }
     }
@@ -325,16 +298,11 @@ mod tests {
             "updateTime: 2026-09-19T12:01:00Z",
             "deleteTime: 2026-09-19T12:10:00Z",
             "sessionId: sess-123",
-            "initialBackoff: 30s",
-            "maxBackoff: 300s",
-            "backoffMultiplier: 2",
-            "state: TASK_STATE_WORKING",
-            "reason: TASK_STATUS_REASON_SANDBOX_CRASHED",
-            "result: TASK_RESULT_SUCCEEDED",
-            "structuredOutput:",
-            "ateActorTemplate: ax-3f9c1a2b5d7e9f01",
+            "state: TASK_STATE_RUNNING",
+            "ateTemplate:",
+            "name: ax-3f9c1a2b5d7e9f01",
             "resolvedArgv:",
-            "previousFailure: exit status 1",
+            "actorUid: uid-1",
         ] {
             assert!(out.contains(want), "yaml missing {want}:\n{out}");
         }
@@ -502,7 +470,8 @@ spec:
       limits:
         cpu: "4"
         memory: "8Gi"
-    ateActorTemplate: base-tmpl
+    ateTemplate:
+      name: base-tmpl
   setup:
     git:
       - name: origin

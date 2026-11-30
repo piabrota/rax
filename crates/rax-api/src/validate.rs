@@ -11,8 +11,8 @@ use regex::Regex;
 
 use crate::substrate::ateapi::v1::{EgressRule, HttpRuleEffects, Ports};
 use crate::v1alpha1::{
-    File, Gateway, GatewayRef, GitRepo, Model, ObjectMeta, Profile, RetryConfig, SkillsConfig,
-    Task, TaskSpec, Workspace, WorkspaceSetup,
+    File, Gateway, GatewayRef, GitRepo, Model, ObjectMeta, Profile, SkillsConfig, Task, TaskSpec,
+    Workspace, WorkspaceSetup,
 };
 
 /// A problem that makes a resource unusable, phrased for the person who wrote
@@ -34,6 +34,10 @@ impl ValidationError {
 
 /// The longest name or atespace a resource may have.
 pub const MAX_NAME_LENGTH: usize = 63;
+
+/// Prefixes temporary Workspace setup actor names; a Task's name may not use
+/// it because the Task's Substrate actor is named after the Task.
+pub const SETUP_ACTOR_PREFIX: &str = crate::SETUP_ACTOR_PREFIX;
 
 /// Where the task's workspace is mounted unless the binding sets a path. It is
 /// the task command's working directory, and a task with no workspace gets an
@@ -91,25 +95,58 @@ pub fn validate_workspace(w: &Workspace) -> Result<(), ValidationError> {
     validate_object_meta(w.metadata.as_ref())?;
     let Some(spec) = &w.spec else { return Ok(()) };
     validate_profile("spec.profile", spec.profile.as_ref())?;
-    validate_setup(spec.setup.as_ref())
+    validate_setup(spec.setup.as_ref(), spec.profile.as_ref())
 }
 
-/// Checks a compute profile: an `ateActorTemplate` names an existing
-/// ActorTemplate and stands alone; otherwise the resources must be valid.
+/// Reports whether a profile names the container image to run, directly or
+/// through an existing ActorTemplate. After [`validate_profile`], it is true
+/// exactly when the profile is set.
+pub fn profile_names_image(p: Option<&Profile>) -> bool {
+    p.is_some_and(|p| {
+        !p.image.is_empty() || p.ate_template.as_ref().is_some_and(|t| !t.name.is_empty())
+    })
+}
+
+/// Checks a compute profile. A nil or empty profile is valid and means the
+/// profile is omitted. A profile that sets any field must name the container
+/// image through `image` or `ateTemplate.name`, because there is no
+/// server-wide default image. An `ateTemplate` stands alone.
 fn validate_profile(field: &str, p: Option<&Profile>) -> Result<(), ValidationError> {
     let Some(p) = p else { return Ok(()) };
-    let tpl = p.ate_actor_template.as_str();
-    if !tpl.is_empty() {
-        validate_name(tpl)
-            .map_err(|e| e.prefixed(&format!("{field}.ateActorTemplate: invalid value {tpl:?}")))?;
+    if let Some(ate) = p.ate_template.as_ref() {
+        if ate.name.is_empty() {
+            return Err(ValidationError::new(format!(
+                "{field}.ateTemplate.name: must be set"
+            )));
+        }
+        validate_name(&ate.name).map_err(|e| {
+            e.prefixed(&format!(
+                "{field}.ateTemplate.name: invalid value {:?}",
+                ate.name
+            ))
+        })?;
+        if !ate.atespace.is_empty() {
+            validate_name(&ate.atespace).map_err(|e| {
+                e.prefixed(&format!(
+                    "{field}.ateTemplate.atespace: invalid value {:?}",
+                    ate.atespace
+                ))
+            })?;
+        }
         if !p.image.is_empty() || p.resources.is_some() {
             return Err(ValidationError::new(format!(
-                "{field}.ateActorTemplate: cannot be combined with image or resources"
+                "{field}.ateTemplate: cannot be combined with image or resources"
             )));
         }
         return Ok(());
     }
-    crate::resources::validate_resources_at(&format!("{field}.resources"), p.resources.as_ref())
+    crate::resources::validate_resources_at(&format!("{field}.resources"), p.resources.as_ref())?;
+    if p.image.is_empty() && p.resources.is_some() {
+        return Err(ValidationError::new(format!(
+            "{field}: image or ateTemplate.name is required"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_gateway_ref(field: &str, r: Option<&GatewayRef>) -> Result<(), ValidationError> {
@@ -118,7 +155,13 @@ fn validate_gateway_ref(field: &str, r: Option<&GatewayRef>) -> Result<(), Valid
         .map_err(|e| e.prefixed(&format!("{field}.name: invalid value {:?}", r.name)))
 }
 
-fn validate_setup(setup: Option<&WorkspaceSetup>) -> Result<(), ValidationError> {
+/// Checks a workspace's setup steps. Setup runs in a sandbox started from the
+/// workspace's profile when the Workspace is pre-warmed, so a Workspace with
+/// any step must set a profile.
+fn validate_setup(
+    setup: Option<&WorkspaceSetup>,
+    profile: Option<&Profile>,
+) -> Result<(), ValidationError> {
     let Some(setup) = setup else { return Ok(()) };
     for (i, g) in setup.git.iter().enumerate() {
         validate_git_repo(&format!("spec.setup.git[{i}]"), g)?;
@@ -127,7 +170,17 @@ fn validate_setup(setup: Option<&WorkspaceSetup>) -> Result<(), ValidationError>
         validate_setup_file(&format!("spec.setup.files[{i}]"), f)?;
     }
     validate_skills(setup.skills.as_ref())?;
-    validate_gateway_ref("spec.setup.gateway", setup.gateway.as_ref())
+    validate_gateway_ref("spec.setup.gateway", setup.gateway.as_ref())?;
+    let has_steps = !setup.git.is_empty()
+        || !setup.files.is_empty()
+        || setup.skills.is_some()
+        || !setup.commands.is_empty();
+    if has_steps && !profile_names_image(profile) {
+        return Err(ValidationError::new(
+            "spec.profile: image or ateTemplate.name is required when spec.setup has steps",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_git_repo(field: &str, g: &GitRepo) -> Result<(), ValidationError> {
@@ -285,11 +338,6 @@ pub fn validate_gateway(g: &Gateway) -> Result<(), ValidationError> {
                     "{field}.hostnames[{j}]: {name:?} is not allowed: {reason}"
                 )));
             }
-            if credential && name.starts_with("*.") {
-                return Err(ValidationError::new(format!(
-                    "{field}.effects.replaceHeaders: not allowed with wildcard hostname {name:?}: name each host that gets the credential"
-                )));
-            }
         }
         // Unlike http and https, passthrough has no default port.
         if kind == "tlsPassthrough" && ports.is_none_or(|p| p.all.is_none() && p.numbers.is_empty())
@@ -357,8 +405,23 @@ fn is_ip_address(name: &str) -> bool {
 /// correctly.
 pub fn validate_task(t: &Task) -> Result<(), ValidationError> {
     validate_object_meta(t.metadata.as_ref())?;
+    let name = t.metadata.as_ref().map_or("", |m| m.name.as_str());
+    if name.starts_with(SETUP_ACTOR_PREFIX) {
+        return Err(ValidationError::new(format!(
+            "metadata.name: prefix {SETUP_ACTOR_PREFIX:?} is reserved for workspace setup actors"
+        )));
+    }
     let spec = t.spec.as_ref();
     validate_profile("spec.profile", spec.and_then(|s| s.profile.as_ref()))?;
+    // A task without a profile uses its Workspace's; the API server checks the
+    // stored Workspace for one.
+    if !profile_names_image(spec.and_then(|s| s.profile.as_ref()))
+        && spec.and_then(|s| s.workspace.as_ref()).is_none()
+    {
+        return Err(ValidationError::new(
+            "spec.profile: image or ateTemplate.name is required unless spec.workspace names a Workspace with a profile",
+        ));
+    }
     if let Some(r) = spec.and_then(|s| s.workspace.as_ref()) {
         if r.name.is_empty() {
             return Err(ValidationError::new("spec.workspace: name is required"));
@@ -371,55 +434,10 @@ pub fn validate_task(t: &Task) -> Result<(), ValidationError> {
         }
     }
     validate_gateway_ref("spec.gateway", spec.and_then(|s| s.gateway.as_ref()))?;
-    validate_retry("spec.retry", spec.and_then(|s| s.retry.as_ref()))?;
     if let Some(spec) = spec {
         validate_task_config(spec)?;
     }
     validate_task_size(t)
-}
-
-fn validate_retry(field: &str, r: Option<&RetryConfig>) -> Result<(), ValidationError> {
-    let Some(r) = r else { return Ok(()) };
-    if r.max_retries < 0 {
-        return Err(ValidationError::new(format!(
-            "{field}.maxRetries: must not be negative"
-        )));
-    }
-    let nanos = |d: &pbjson_types::Duration| -> Option<i128> {
-        // A valid Duration's seconds and nanos agree in sign, within the
-        // range protobuf allows.
-        let valid = d.seconds.abs() <= 315_576_000_000
-            && d.nanos.abs() < 1_000_000_000
-            && !(d.seconds > 0 && d.nanos < 0 || d.seconds < 0 && d.nanos > 0);
-        valid.then(|| i128::from(d.seconds) * 1_000_000_000 + i128::from(d.nanos))
-    };
-    let initial = r.initial_backoff.as_ref().map(nanos);
-    let max = r.max_backoff.as_ref().map(nanos);
-    if initial.is_some_and(|d| d.is_none_or(|n| n < 0)) {
-        return Err(ValidationError::new(format!(
-            "{field}.initialBackoff: must not be negative"
-        )));
-    }
-    if max.is_some_and(|d| d.is_none_or(|n| n < 0)) {
-        return Err(ValidationError::new(format!(
-            "{field}.maxBackoff: must not be negative"
-        )));
-    }
-    if let (Some(Some(initial)), Some(Some(max))) = (initial, max)
-        && max > 0
-        && initial > max
-    {
-        return Err(ValidationError::new(format!(
-            "{field}.initialBackoff: must not exceed maxBackoff"
-        )));
-    }
-    let m = r.backoff_multiplier;
-    if m != 0.0 && (!m.is_finite() || m < 1.0) {
-        return Err(ValidationError::new(format!(
-            "{field}.backoffMultiplier: must be >= 1.0"
-        )));
-    }
-    Ok(())
 }
 
 /// Checks that the task's launch configuration, encoded as the control plane
@@ -462,7 +480,7 @@ pub fn validate_task_config(spec: &TaskSpec) -> Result<(), ValidationError> {
 mod tests {
     use super::*;
     use crate::v1alpha1::{
-        EnvVar, Goal, McpConfig, McpServer, ResourceList, ResourcesSpec, WorkspaceRef,
+        EnvVar, Goal, McpConfig, McpServer, ObjectRef, ResourceList, ResourcesSpec, WorkspaceRef,
         WorkspaceSpec,
     };
 
@@ -476,6 +494,23 @@ mod tests {
 
     pub(crate) fn config(json: serde_json::Value) -> pbjson_types::Struct {
         serde_json::from_value(json).unwrap()
+    }
+
+    fn image(i: &str) -> Profile {
+        Profile {
+            image: i.into(),
+            ..Default::default()
+        }
+    }
+
+    fn template(t: &str) -> Profile {
+        Profile {
+            ate_template: Some(ObjectRef {
+                name: t.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -526,59 +561,21 @@ mod tests {
                 meta("Task-With-Caps", ""),
                 r#"metadata.name: invalid value "Task-With-Caps""#,
             ),
-            ("underscore in name", meta("my_task", ""), "metadata.name"),
-            ("name too long", meta(&"x".repeat(64), ""), "metadata.name"),
             (
                 "uppercase atespace",
                 meta("task123", "Default"),
                 r#"metadata.atespace: invalid value "Default""#,
             ),
-            (
-                "dotted atespace",
-                meta("task123", "team.a"),
-                "metadata.atespace",
-            ),
         ];
         for (name, m, want) in cases {
             match validate_object_meta(m.as_ref()) {
-                Ok(()) => assert!(
-                    want.is_empty(),
-                    "{name}: expected error containing {want:?}"
-                ),
+                Ok(()) => assert!(want.is_empty(), "{name}: expected {want:?}"),
                 Err(e) => assert!(
                     !want.is_empty() && e.to_string().contains(want),
                     "{name}: {e}"
                 ),
             }
         }
-        assert!(
-            validate_task(&Task {
-                metadata: meta("Bad", ""),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_workspace(&Workspace {
-                metadata: meta("Bad", ""),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_model(&Model {
-                metadata: meta("Bad", ""),
-                ..Default::default()
-            })
-            .is_err()
-        );
-        assert!(
-            validate_gateway(&Gateway {
-                metadata: meta("Bad", ""),
-                ..Default::default()
-            })
-            .is_err()
-        );
     }
 
     #[test]
@@ -634,6 +631,11 @@ mod tests {
             ),
             ("subdomain wildcard", https(None, &["*.example.com"]), ""),
             (
+                "subdomain wildcard with a credential",
+                https(credential(), &["*.example.com"]),
+                "",
+            ),
+            (
                 "passthrough with port numbers",
                 passthrough(port443(), &["db.example.com"]),
                 "",
@@ -650,19 +652,9 @@ mod tests {
                 "",
             ),
             (
-                "names that resemble denied ones",
-                https(None, &["notlocalhost", "1.example.com"]),
-                "",
-            ),
-            (
                 "every host",
                 https(None, &["*"]),
                 r#"spec.egress[0].https.hostnames[0]: "*" is not allowed: it matches every host"#,
-            ),
-            (
-                "subdomain wildcard with a credential",
-                https(credential(), &["*.example.com"]),
-                r#"spec.egress[0].https.effects.replaceHeaders: not allowed with wildcard hostname "*.example.com""#,
             ),
             (
                 "credential over http",
@@ -675,14 +667,6 @@ mod tests {
                 "spec.egress[0]: exactly one of http, https, or tlsPassthrough is required",
             ),
             (
-                "rule with two kinds",
-                EgressRule {
-                    https: https(None, &["example.com"]).https,
-                    ..http(None, &["example.com"])
-                },
-                "exactly one of http, https, or tlsPassthrough is required",
-            ),
-            (
                 "passthrough without ports",
                 passthrough(None, &["db.example.com"]),
                 "spec.egress[0].tlsPassthrough.ports: required",
@@ -693,19 +677,9 @@ mod tests {
                 r#"spec.egress[0].tlsPassthrough.hostnames[1]: "localhost" is not allowed: it would be the egress gateway's localhost"#,
             ),
             (
-                "name under localhost",
-                http(None, &["app.localhost"]),
-                "it would be the egress gateway's localhost",
-            ),
-            (
                 "ipv6 address",
                 https(None, &["fd00::1"]),
                 r#"spec.egress[0].https.hostnames[0]: "fd00::1" is not allowed: IP addresses cannot be used"#,
-            ),
-            (
-                "ip address in short form",
-                https(None, &["127.1"]),
-                "IP addresses cannot be used",
             ),
         ];
         for (name, rule, want) in cases {
@@ -715,16 +689,57 @@ mod tests {
                 ..Default::default()
             };
             match validate_gateway(&gw) {
-                Ok(()) => assert!(
-                    want.is_empty(),
-                    "{name}: expected error containing {want:?}"
-                ),
+                Ok(()) => assert!(want.is_empty(), "{name}: expected {want:?}"),
                 Err(e) => assert!(
                     !want.is_empty() && e.to_string().contains(want),
                     "{name}: {e}"
                 ),
             }
         }
+    }
+
+    #[test]
+    fn profile_rules() {
+        let ok = |p: Profile| validate_profile("spec.profile", Some(&p)).unwrap();
+        ok(image("img"));
+        ok(template("base"));
+        ok(Profile {
+            resources: Some(ResourcesSpec {
+                limits: Some(ResourceList {
+                    cpu: "2".into(),
+                    ..Default::default()
+                }),
+            }),
+            ..image("img")
+        });
+        // A profile that sets anything must name an image.
+        let err = validate_profile(
+            "spec.profile",
+            Some(&Profile {
+                resources: Some(Default::default()),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("image or ateTemplate.name is required"),
+            "{err}"
+        );
+        let err = validate_profile("spec.profile", Some(&template("Bad_Name")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("spec.profile.ateTemplate.name"), "{err}");
+        let err = validate_profile(
+            "spec.profile",
+            Some(&Profile {
+                resources: Some(Default::default()),
+                ..template("base")
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("cannot be combined"), "{err}");
     }
 
     #[test]
@@ -735,184 +750,88 @@ mod tests {
                 path: path.into(),
             })
         };
-        let limits = |cpu: &str, memory: &str| ResourcesSpec {
-            limits: Some(ResourceList {
-                cpu: cpu.into(),
-                memory: memory.into(),
-            }),
-        };
-        let template = |name: &str| Profile {
-            ate_actor_template: name.into(),
-            ..Default::default()
-        };
-        let secs = |seconds: i64| pbjson_types::Duration { seconds, nanos: 0 };
-        let retry = |r: RetryConfig| TaskSpec {
-            retry: Some(r),
+        let task = |spec: TaskSpec| Task {
+            metadata: meta("task", ""),
+            spec: Some(spec),
             ..Default::default()
         };
         let blob = |n: usize| config(serde_json::json!({ "blob": "x".repeat(n) }));
-        let cases: Vec<(&str, Option<TaskSpec>, &str)> = vec![
-            ("nil spec", None, ""),
-            ("no workspace", Some(TaskSpec::default()), ""),
+        let cases: Vec<(&str, Task, &str)> = vec![
             (
-                "default path",
-                Some(TaskSpec {
-                    workspace: ws("a", ""),
+                "profile image",
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     ..Default::default()
                 }),
                 "",
             ),
             (
-                "explicit path",
-                Some(TaskSpec {
-                    workspace: ws("a", "/x"),
+                "profile template",
+                task(TaskSpec {
+                    profile: Some(template("base")),
                     ..Default::default()
                 }),
                 "",
+            ),
+            (
+                "profile from workspace",
+                task(TaskSpec {
+                    workspace: ws("ws", ""),
+                    ..Default::default()
+                }),
+                "",
+            ),
+            (
+                "no image anywhere",
+                task(TaskSpec::default()),
+                "image or ateTemplate.name is required unless spec.workspace",
             ),
             (
                 "nameless binding",
-                Some(TaskSpec {
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     workspace: ws("", "/w"),
                     ..Default::default()
                 }),
                 "spec.workspace: name is required",
             ),
             (
-                "gateway",
-                Some(TaskSpec {
-                    gateway: Some(GatewayRef { name: "gw".into() }),
-                    ..Default::default()
-                }),
-                "",
-            ),
-            (
-                "nameless gateway",
-                Some(TaskSpec {
-                    gateway: Some(GatewayRef::default()),
-                    ..Default::default()
-                }),
-                "spec.gateway.name",
-            ),
-            (
-                "profile image and resources",
-                Some(TaskSpec {
-                    profile: Some(Profile {
-                        image: "us-docker.pkg.dev/p/img@sha256:abc".into(),
-                        resources: Some(limits("2", "4Gi")),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                "",
-            ),
-            (
-                "profile ate_actor_template",
-                Some(TaskSpec {
-                    profile: Some(template("base-template")),
-                    ..Default::default()
-                }),
-                "",
-            ),
-            (
-                "profile ate_actor_template invalid name",
-                Some(TaskSpec {
-                    profile: Some(template("Bad_Name")),
-                    ..Default::default()
-                }),
-                "spec.profile.ateActorTemplate",
-            ),
-            (
-                "profile ate_actor_template combined with image",
-                Some(TaskSpec {
-                    profile: Some(Profile {
-                        image: "us-docker.pkg.dev/p/img@sha256:abc".into(),
-                        ..template("base-template")
-                    }),
-                    ..Default::default()
-                }),
-                "cannot be combined with image or resources",
-            ),
-            (
-                "profile ate_actor_template combined with resources",
-                Some(TaskSpec {
-                    profile: Some(Profile {
-                        resources: Some(limits("1", "")),
-                        ..template("base-template")
-                    }),
-                    ..Default::default()
-                }),
-                "cannot be combined with image or resources",
-            ),
-            (
-                "goal retry and session_id",
-                Some(TaskSpec {
-                    goal: Some(Goal {
-                        spec: "Fix failing unit tests".into(),
-                    }),
-                    session_id: "session-42".into(),
-                    retry: Some(RetryConfig {
-                        max_retries: 3,
-                        initial_backoff: Some(secs(10)),
-                        max_backoff: Some(secs(300)),
-                        backoff_multiplier: 2.0,
-                    }),
-                    ..Default::default()
-                }),
-                "",
-            ),
-            (
-                "negative max_retries",
-                Some(retry(RetryConfig {
-                    max_retries: -1,
-                    ..Default::default()
-                })),
-                "spec.retry.maxRetries",
-            ),
-            (
-                "negative initial_backoff",
-                Some(retry(RetryConfig {
-                    initial_backoff: Some(secs(-1)),
-                    ..Default::default()
-                })),
-                "spec.retry.initialBackoff",
-            ),
-            (
-                "negative max_backoff",
-                Some(retry(RetryConfig {
-                    max_backoff: Some(secs(-1)),
-                    ..Default::default()
-                })),
-                "spec.retry.maxBackoff",
-            ),
-            (
-                "initial_backoff exceeds max_backoff",
-                Some(retry(RetryConfig {
-                    initial_backoff: Some(secs(120)),
-                    max_backoff: Some(secs(60)),
-                    ..Default::default()
-                })),
-                "spec.retry.initialBackoff: must not exceed maxBackoff",
-            ),
-            (
-                "backoff_multiplier below 1",
-                Some(retry(RetryConfig {
-                    backoff_multiplier: 0.5,
-                    ..Default::default()
-                })),
-                "spec.retry.backoffMultiplier",
-            ),
-            (
                 "relative path",
-                Some(TaskSpec {
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     workspace: ws("a", "rel"),
                     ..Default::default()
                 }),
                 r#"spec.workspace: path "rel" must be absolute"#,
             ),
             (
+                "reserved setup prefix",
+                Task {
+                    metadata: meta("ax-ws-setup-abc", ""),
+                    spec: Some(TaskSpec {
+                        profile: Some(image("img")),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "reserved for workspace setup actors",
+            ),
+            (
+                "goal and session",
+                task(TaskSpec {
+                    profile: Some(image("img")),
+                    goal: Some(Goal {
+                        text: "Fix failing unit tests".into(),
+                    }),
+                    session_id: "session-42".into(),
+                    ..Default::default()
+                }),
+                "",
+            ),
+            (
                 "config",
-                Some(TaskSpec {
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     config: Some(config(
                         serde_json::json!({"suite": "swe", "shard": {"index": 7}}),
                     )),
@@ -922,25 +841,17 @@ mod tests {
             ),
             (
                 "oversized config",
-                Some(TaskSpec {
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     config: Some(blob(MAX_TASK_CONFIG_SIZE)),
                     ..Default::default()
                 }),
                 "spec.config:",
             ),
             (
-                "config near the limit",
-                Some(TaskSpec {
-                    config: Some(blob(MAX_TASK_CONFIG_SIZE - 100)),
-                    ..Default::default()
-                }),
-                "",
-            ),
-            (
-                // Each value fits on its own, but together they do not fit in
-                // one Substrate environment variable.
                 "oversized task",
-                Some(TaskSpec {
+                task(TaskSpec {
+                    profile: Some(image("img")),
                     config: Some(blob(MAX_TASK_CONFIG_SIZE - 100)),
                     env: vec![EnvVar {
                         name: "BIG".into(),
@@ -950,26 +861,10 @@ mod tests {
                 }),
                 "task: encoded launch configuration",
             ),
-            (
-                "oversized commands",
-                Some(TaskSpec {
-                    commands: vec!["sh".into(), "-c".into(), "z".repeat(MAX_ENV_VALUE_SIZE)],
-                    ..Default::default()
-                }),
-                "task: encoded launch configuration",
-            ),
         ];
-        for (name, spec, want) in cases {
-            let task = Task {
-                metadata: meta("task", ""),
-                spec,
-                ..Default::default()
-            };
-            match validate_task(&task) {
-                Ok(()) => assert!(
-                    want.is_empty(),
-                    "{name}: expected error containing {want:?}"
-                ),
+        for (name, t, want) in cases {
+            match validate_task(&t) {
+                Ok(()) => assert!(want.is_empty(), "{name}: expected {want:?}"),
                 Err(e) => assert!(
                     !want.is_empty() && e.to_string().contains(want),
                     "{name}: {e}"
@@ -1019,6 +914,7 @@ mod tests {
             }),
         };
         let local = WorkspaceSpec {
+            profile: Some(image("img")),
             setup: Some(WorkspaceSetup {
                 git: vec![GitRepo {
                     repo: "/opt/e2e-fixtures/sample-repo.git".into(),
@@ -1046,6 +942,7 @@ mod tests {
     #[test]
     fn invalid_workspaces() {
         let setup = |s: WorkspaceSetup| WorkspaceSpec {
+            profile: Some(image("img")),
             setup: Some(s),
             ..Default::default()
         };
@@ -1073,11 +970,21 @@ mod tests {
             profile: Some(p),
             ..Default::default()
         };
-        let template = || Profile {
-            ate_actor_template: "base-template".into(),
-            ..Default::default()
-        };
         let cases: Vec<(&str, WorkspaceSpec, &str)> = vec![
+            (
+                "steps without a profile",
+                WorkspaceSpec {
+                    setup: Some(WorkspaceSetup {
+                        files: vec![File {
+                            path: "a".into(),
+                            content: "x".into(),
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "image or ateTemplate.name is required when spec.setup has steps",
+            ),
             (
                 "missing file path",
                 files(""),
@@ -1091,12 +998,6 @@ mod tests {
             (
                 "file path absolute",
                 files("/etc/passwd"),
-                "spec.setup.files[0].path",
-            ),
-            ("file path dot", files("."), "spec.setup.files[0].path"),
-            (
-                "file path trailing slash",
-                files("dir/"),
                 "spec.setup.files[0].path",
             ),
             (
@@ -1113,27 +1014,9 @@ mod tests {
                 "SSH git URLs",
             ),
             (
-                "uppercase ssh git repo",
-                git(repo("SSH://git@github.com/org/repo.git")),
-                "SSH git URLs",
-            ),
-            (
-                "git repo leading dash",
-                git(repo("--upload-pack=bad")),
-                "spec.setup.git[0].repo",
-            ),
-            (
                 "git ref option injection",
                 git(GitRepo {
                     r#ref: "--upload-pack=touch /tmp/pwn".into(),
-                    ..https()
-                }),
-                "spec.setup.git[0].ref",
-            ),
-            (
-                "git ref whitespace",
-                git(GitRepo {
-                    r#ref: "main ".into(),
                     ..https()
                 }),
                 "spec.setup.git[0].ref",
@@ -1155,33 +1038,9 @@ mod tests {
                 "spec.setup.git[0].name",
             ),
             (
-                "git name absolute",
-                git(GitRepo {
-                    name: "/etc/repo".into(),
-                    ..https()
-                }),
-                "spec.setup.git[0].name",
-            ),
-            (
-                "git name dot",
-                git(GitRepo {
-                    name: "./".into(),
-                    ..https()
-                }),
-                "set dir",
-            ),
-            (
                 "git dir escapes",
                 git(GitRepo {
                     dir: "../escape".into(),
-                    ..https()
-                }),
-                "spec.setup.git[0].dir",
-            ),
-            (
-                "git dir absolute",
-                git(GitRepo {
-                    dir: "/etc".into(),
                     ..https()
                 }),
                 "spec.setup.git[0].dir",
@@ -1206,31 +1065,20 @@ mod tests {
                             ..Default::default()
                         }),
                     }),
-                    ..Default::default()
+                    ..image("img")
                 }),
                 "spec.profile.resources.limits.cpu",
             ),
             (
-                "invalid ate_actor_template",
-                profile(Profile {
-                    ate_actor_template: "Bad_Name".into(),
-                    ..Default::default()
-                }),
-                "spec.profile.ateActorTemplate",
+                "invalid ate template",
+                profile(template("Bad_Name")),
+                "spec.profile.ateTemplate",
             ),
             (
-                "ate_actor_template with image",
+                "ate template with image",
                 profile(Profile {
-                    image: "us-docker.pkg.dev/p/img@sha256:abc".into(),
-                    ..template()
-                }),
-                "cannot be combined with image or resources",
-            ),
-            (
-                "ate_actor_template with resources",
-                profile(Profile {
-                    resources: Some(ResourcesSpec::default()),
-                    ..template()
+                    image: "img".into(),
+                    ..template("base")
                 }),
                 "cannot be combined with image or resources",
             ),

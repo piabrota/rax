@@ -290,6 +290,7 @@ mod tests {
             }),
             spec: Some(TaskSpec {
                 profile: Some(Profile {
+                    image: "img".into(),
                     resources: Some(r),
                     ..Default::default()
                 }),

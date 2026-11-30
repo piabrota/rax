@@ -20,7 +20,7 @@ pub use client::{Client, ClientOptions, DEFAULT_TARGET, TokenInterceptor, worker
 pub use retry::RetryPolicy;
 pub use template::{
     DEFAULT_CPU_MILLICORES, DEFAULT_GUEST_COMMAND, DEFAULT_MEMORY_BYTES, build_actor_template,
-    resource_limits,
+    mount_runner_volume, resource_limits,
 };
 
 use tonic::{Code, Status};

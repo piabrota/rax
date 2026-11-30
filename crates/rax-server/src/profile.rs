@@ -10,10 +10,7 @@
 //! snapshots.
 
 use rax_api::v1alpha1::Profile;
-use rax_api::{
-    DEFAULT_ATESPACE, DEFAULT_TASK_IMAGE, MAX_NAME_LENGTH, ValidationError, parse_cpu_millicores,
-    parse_memory_bytes,
-};
+use rax_api::{DEFAULT_ATESPACE, ValidationError, parse_cpu_millicores, parse_memory_bytes};
 use rax_substrate::ateapi::{ActorTemplate, ResourceRequirements, Resources, SnapshotFidelity};
 use rax_substrate::{DEFAULT_CPU_MILLICORES, DEFAULT_MEMORY_BYTES, build_actor_template};
 use sha2::{Digest, Sha256};
@@ -39,14 +36,29 @@ pub fn effective_profile(workspace: Option<&Profile>, task: Option<&Profile>) ->
 fn is_profile_empty(p: Option<&Profile>) -> bool {
     let Some(p) = p else { return true };
     let limits = p.resources.as_ref().and_then(|r| r.limits.as_ref());
-    p.ate_actor_template.is_empty()
+    p.ate_template.as_ref().is_none_or(|t| t.name.is_empty())
         && p.image.is_empty()
         && limits.is_none_or(|l| l.cpu.is_empty() && l.memory.is_empty())
 }
 
-/// Resolves a profile to the name of its shared ActorTemplate and, for an
-/// AX-managed one, the template to create. A profile naming an existing
-/// `ateActorTemplate` resolves to that name and no template.
+/// The atespace of the ActorTemplate a profile names: `ateTemplate.atespace`
+/// when set, otherwise the resource's own atespace.
+pub fn profile_template_atespace(task_atespace: &str, p: &Profile) -> String {
+    if let Some(atespace) = p.ate_template.as_ref().map(|t| t.atespace.as_str())
+        && !atespace.is_empty()
+    {
+        return atespace.to_owned();
+    }
+    if task_atespace.is_empty() {
+        DEFAULT_ATESPACE.into()
+    } else {
+        task_atespace.to_owned()
+    }
+}
+
+/// Resolves a profile to the atespace and name of its shared ActorTemplate
+/// and, for an AX-managed one, the template to create. A profile naming an
+/// existing `ateTemplate` resolves to that reference and no template.
 ///
 /// The name is `ax-` and 16 hex digits of a digest of the image, the runner
 /// image, the CPU and memory limits (omitted ones at their defaults, so they
@@ -55,20 +67,30 @@ pub fn resolve_profile_template(
     atespace: &str,
     p: &Profile,
     runner_image: &str,
-) -> Result<(String, Option<ActorTemplate>), ValidationError> {
+) -> Result<(String, String, Option<ActorTemplate>), ValidationError> {
     let atespace = if atespace.is_empty() {
         DEFAULT_ATESPACE
     } else {
         atespace
     };
-    if !p.ate_actor_template.is_empty() {
-        return Ok((p.ate_actor_template.clone(), None));
+    if let Some(name) = p
+        .ate_template
+        .as_ref()
+        .map(|t| t.name.as_str())
+        .filter(|n| !n.is_empty())
+    {
+        return Ok((
+            profile_template_atespace(atespace, p),
+            name.to_owned(),
+            None,
+        ));
     }
-    let image = if p.image.is_empty() {
-        DEFAULT_TASK_IMAGE
-    } else {
-        p.image.as_str()
-    };
+    let image = p.image.as_str();
+    if image.is_empty() {
+        return Err(ValidationError::new(
+            "profile must set image or ateTemplate.name",
+        ));
+    }
     let limits = p.resources.as_ref().and_then(|r| r.limits.as_ref());
     let cpu_millicores = match limits.map(|l| l.cpu.as_str()).filter(|c| !c.is_empty()) {
         Some(cpu) => parse_cpu_millicores(cpu).map_err(|e| e.prefixed("profile cpu limit"))?,
@@ -107,33 +129,41 @@ pub fn resolve_profile_template(
     if let Some(snap) = tmpl.snapshot_config.as_mut() {
         snap.preferred_fidelity = fidelity as i32;
     }
-    Ok((name, Some(tmpl)))
+    rax_substrate::mount_runner_volume(&mut tmpl, runner_image);
+    Ok((atespace.to_owned(), name, Some(tmpl)))
 }
 
-/// The most digits a `u64` revision has.
-const MAX_U64_DIGITS: usize = 20;
-/// How much of the workspace name a tag keeps: room is left for "ws-", the
-/// separators, an 8-digit workspace hash, a 16-digit template hash and "-r"
-/// with up to 20 revision digits within [`MAX_NAME_LENGTH`].
-const MAX_TAG_WORKSPACE_PREFIX: usize =
-    MAX_NAME_LENGTH - "ws-".len() - 1 - 8 - 1 - 16 - "-r".len() - MAX_U64_DIGITS;
+/// A 16-hex (64-bit) identifier derived from a workspace UID, so Tag and
+/// temporary setup actor names stay within [`MAX_NAME_LENGTH`] and survive a
+/// delete and recreate under the same Workspace name.
+fn workspace_id_hash(workspace_uid: &str) -> String {
+    hex::encode(&Sha256::digest(workspace_uid.as_bytes())[..8])
+}
 
-/// Names the snapshot Tag of a workspace prepared with a template, at a
-/// revision: `ws-<prefix>-<hash(workspace)>-<hash(template)>-r<revision>`.
-/// Every tag of one workspace shares the part up to the template hash, and
-/// the name is always a valid resource name.
-pub fn workspace_tag_name(workspace: &str, template: &str, revision: u64) -> String {
-    let ws_sum = Sha256::digest(workspace.as_bytes());
+/// The deterministic Tag prefix shared by every snapshot Tag of a workspace,
+/// across compute templates and revisions.
+pub fn workspace_tag_prefix(workspace_uid: &str) -> String {
+    format!("ws-{}-", workspace_id_hash(workspace_uid))
+}
+
+/// Names a workspace's snapshot Tag for a template and revision:
+/// `ws-<16hex(uid)>-<16hex(template)>-r<revision>`, always a valid resource
+/// name and at most 58 characters.
+pub fn workspace_tag_name(workspace_uid: &str, template: &str, revision: u64) -> String {
     let tpl_sum = Sha256::digest(template.as_bytes());
-    let cut = workspace
-        .char_indices()
-        .nth(MAX_TAG_WORKSPACE_PREFIX)
-        .map_or(workspace.len(), |(i, _)| i);
-    let prefix = workspace[..cut].trim_end_matches('-');
     format!(
-        "ws-{prefix}-{}-{}-r{revision}",
-        hex::encode(&ws_sum[..4]),
+        "{}{}-r{revision}",
+        workspace_tag_prefix(workspace_uid),
         hex::encode(&tpl_sum[..8])
+    )
+}
+
+/// The prefix of the temporary setup actors of a workspace.
+pub fn setup_actor_prefix(workspace_uid: &str) -> String {
+    format!(
+        "{}{}-",
+        rax_api::SETUP_ACTOR_PREFIX,
+        workspace_id_hash(workspace_uid)
     )
 }
 
@@ -161,7 +191,10 @@ mod tests {
 
     fn template(t: &str) -> Profile {
         Profile {
-            ate_actor_template: t.into(),
+            ate_template: Some(rax_api::v1alpha1::ObjectRef {
+                name: t.into(),
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -217,8 +250,8 @@ mod tests {
             resources: limits("1000m", "1024Mi"),
             ..image("img@sha256:abc")
         };
-        let (n1, t1) = resolve_profile_template("default", &p1, "runner@sha256:r1").unwrap();
-        let (n2, _) = resolve_profile_template("default", &p2, "runner@sha256:r1").unwrap();
+        let (_, n1, t1) = resolve_profile_template("default", &p1, "runner@sha256:r1").unwrap();
+        let (_, n2, _) = resolve_profile_template("default", &p2, "runner@sha256:r1").unwrap();
         assert_eq!(n1, n2, "equivalent profiles");
         assert!(n1.starts_with("ax-") && n1.len() == 19, "{n1}");
         validate_name(&n1).unwrap();
@@ -230,27 +263,28 @@ mod tests {
         assert_eq!(t1.metadata.unwrap().name, n1);
 
         // Omitted limits hash like Substrate's defaults (1000m, 512Mi).
-        let (omitted, _) =
+        let (_, omitted, _) =
             resolve_profile_template("default", &image("img@sha256:abc"), "runner@sha256:r1")
                 .unwrap();
         let explicit = Profile {
             resources: limits("1000m", "512Mi"),
             ..image("img@sha256:abc")
         };
-        let (explicit, _) =
+        let (_, explicit, _) =
             resolve_profile_template("default", &explicit, "runner@sha256:r1").unwrap();
         assert_eq!(omitted, explicit);
 
-        let (other_runner, _) =
+        let (_, other_runner, _) =
             resolve_profile_template("default", &p1, "runner@sha256:r2").unwrap();
         assert_ne!(other_runner, n1);
 
-        let (direct, tmpl) =
+        let (_, direct, tmpl) =
             resolve_profile_template("default", &template("gpu-base"), "runner@sha256:r1").unwrap();
         assert_eq!(direct, "gpu-base");
         assert!(tmpl.is_none());
 
         let bad = Profile {
+            image: "img".into(),
             resources: limits("two", ""),
             ..Default::default()
         };
@@ -261,12 +295,11 @@ mod tests {
     #[test]
     fn workspace_tag_names() {
         let (tpl1, tpl2) = ("ax-3f9c1a2b5d7e9f01", "ax-9999999999999999");
-        let short1 = workspace_tag_name("my-repo-env", tpl1, 1);
-        let short2 = workspace_tag_name("my-repo-env", tpl2, 1);
-        let refreshed = workspace_tag_name("my-repo-env", tpl1, 12);
+        let short1 = workspace_tag_name("uid-1", tpl1, 1);
+        let short2 = workspace_tag_name("uid-1", tpl2, 1);
+        let refreshed = workspace_tag_name("uid-1", tpl1, 12);
         validate_name(&short1).unwrap();
         assert!(short1.ends_with("-r1") && refreshed.ends_with("-r12"));
-        // Tags of one workspace share the owner prefix "ws-<prefix>-<hash>-".
         let owner = |tag: &str| {
             let rev = tag.rfind('-').unwrap();
             let tpl = tag[..rev].rfind('-').unwrap();
@@ -274,15 +307,7 @@ mod tests {
         };
         assert_eq!(owner(&short1), owner(&short2));
         assert_eq!(owner(&short1), owner(&refreshed));
-
-        let long1 = format!("{}1", "a".repeat(62));
-        let long2 = format!("{}2", "a".repeat(62));
-        let tag1 = workspace_tag_name(&long1, tpl1, 1);
-        let tag2 = workspace_tag_name(&long2, tpl1, u64::MAX);
-        validate_name(&tag1).unwrap();
-        validate_name(&tag2).unwrap();
-        assert_ne!(owner(&tag1), owner(&tag2));
-        // A prefix that ends in '-' is trimmed, so the name stays valid.
-        validate_name(&workspace_tag_name("abcdefghijk-xyz", tpl1, 3)).unwrap();
+        assert_ne!(owner(&short1), owner(&workspace_tag_name("uid-2", tpl1, 1)));
+        validate_name(&workspace_tag_name("a".repeat(64).as_str(), tpl1, u64::MAX)).unwrap();
     }
 }

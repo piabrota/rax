@@ -1,15 +1,16 @@
 //! The lifecycle of a task container: start the metadata and guest server,
 //! set up the workspace, then run and supervise the task's command.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use rax_api::EGRESS_TRUST_BUNDLE_PATH;
-use rax_api::v1alpha1::{Task, TaskSpec, Workspace};
+use rax_api::v1alpha1::{McpConfig, Task, TaskSpec, Workspace};
+use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
 
 use crate::metadata::{Server, ServerOptions};
@@ -33,6 +34,27 @@ pub const CA_BUNDLE_ENV: [&str; 5] = [
     "NODE_EXTRA_CA_CERTS",
     "GIT_SSL_CAINFO",
 ];
+
+/// Names the workspace directory: the binding's path, or the default. Setup
+/// and `ssh` sessions get it too.
+pub const WORKSPACE_ENV: &str = "AX_WORKSPACE";
+
+/// The launcher contract: a task without `spec.commands` hands its goal,
+/// config, MCP servers and session to the image's launcher as files.
+pub const GOAL_FILE_ENV: &str = "AX_GOAL_FILE";
+pub const CONFIG_FILE_ENV: &str = "AX_CONFIG_FILE";
+pub const MCP_CONFIG_FILE_ENV: &str = "AX_MCP_CONFIG_FILE";
+pub const SESSION_FILE_ENV: &str = "AX_SESSION_FILE";
+pub const OUTPUT_FILE_ENV: &str = "AX_OUTPUT_FILE";
+
+/// Where the runner looks for the image's launcher.
+pub const DEFAULT_LAUNCHER_PATH: &str = "/usr/local/bin/ax-launcher";
+/// The launcher path images built before the rename still use.
+const DEPRECATED_LAUNCHER_PATH: &str = "/usr/local/bin/ax-harness";
+/// Where the launcher's files are written. It is rewritten on every start.
+pub const DEFAULT_RUN_DIR: &str = "/run/ax";
+/// Records, under the workspace's `.ax` directory, that the launcher finished.
+const LAUNCHER_DONE_FILE: &str = "launcher-done";
 
 /// The name under which git starts this program to ask for the credentials
 /// of an HTTPS remote. The program answers with a placeholder, which is
@@ -72,11 +94,7 @@ pub fn link_git_askpass(dir: &Path) -> Option<PathBuf> {
 }
 
 /// The variables the runner gives every task, except those the task's
-/// `spec.env` sets:
-///  - the CA variables, pointed at `ca_bundle` when that file exists, so
-///    that TLS intercepted on its way out of the sandbox verifies;
-///  - `GIT_ASKPASS`, pointed at `askpass` when there is one, and
-///    `GIT_TERMINAL_PROMPT=0`, so git never waits for someone to type.
+/// `spec.env` sets.
 pub fn default_env(
     spec: &TaskSpec,
     ca_bundle: &Path,
@@ -104,6 +122,9 @@ pub struct CommandExit {
     pub error: Option<String>,
 }
 
+/// Rewrites a task before it runs, whether pushed or configured.
+pub type PrepareTask = Box<dyn Fn(Task, Option<Workspace>) -> Result<Task, String> + Send + Sync>;
+
 /// Controls one [`run`].
 #[derive(Default)]
 pub struct Config {
@@ -118,28 +139,26 @@ pub struct Config {
     pub workspace: Option<Workspace>,
     /// Where AX keeps its state and logs. `None` means [`DEFAULT_AX_DIR`].
     pub ax_dir: Option<PathBuf>,
-    /// A file of CA certificates to trust for outbound TLS. When it exists,
-    /// the CA variables common tools read point at it, unless the task sets
-    /// them. `None` means [`EGRESS_TRUST_BUNDLE_PATH`].
+    /// A file of CA certificates to trust for outbound TLS.
     pub ca_bundle: Option<PathBuf>,
+    /// Where the goal, config, MCP and session files are written. `None`
+    /// means [`DEFAULT_RUN_DIR`].
+    pub run_dir: Option<PathBuf>,
+    /// The image's launcher. `None` means [`DEFAULT_LAUNCHER_PATH`].
+    pub launcher_path: Option<PathBuf>,
+    /// Ignore `task` and `workspace` and wait for the server to push them.
+    pub await_push: bool,
+    /// Rewrites the task before it runs, whether pushed or configured.
+    pub prepare_task: Option<PrepareTask>,
+    /// Overrides whether a pushed task runs as UID and GID 1000 when the
+    /// runner runs as root.
+    pub drop_privileges: Option<bool>,
     /// Called once the task command has exited.
-    pub on_command_exit: Option<Box<dyn FnOnce(CommandExit) + Send>>,
+    pub on_command_exit: Option<Box<dyn FnOnce(CommandExit) + Send + Sync>>,
 }
 
 /// Runs the task-runner lifecycle until `shutdown` completes.
-///
-/// The workspace is set up at the task's workspace path (`/workspace` unless
-/// the binding says otherwise). The task's `spec.commands`, if any, then
-/// runs as a child in its own process group, in that directory, with
-/// `AX_METADATA_URL`, the [`default_env`] and `spec.env` added to its
-/// environment; guest processes get the same variables. The server keeps
-/// serving whether or not the command is still running. On shutdown a
-/// running command gets SIGTERM, a grace period, then SIGKILL.
-///
-/// Errors are returned when workspace setup fails, before the command
-/// starts, or when the runner itself cannot start, such as when a listener
-/// cannot bind or the command cannot launch.
-pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
     let port = if cfg.port == 0 {
         DEFAULT_PORT
     } else {
@@ -150,54 +169,71 @@ pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), 
     } else {
         cfg.metadata_port
     };
-    let spec = cfg
-        .task
-        .as_ref()
-        .and_then(|t| t.spec.clone())
-        .unwrap_or_default();
-    let ws_path = spec.workspace_path().to_owned();
-    let ws_name = spec
-        .workspace
-        .as_ref()
-        .map(|w| w.name.clone())
-        .unwrap_or_default();
-    let ax_dir = cfg.ax_dir.unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
-    tracing::info!(port, workspace = %ws_name, ws_path = %ws_path, "initializing AX task runner");
-
+    let ax_dir = cfg
+        .ax_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
     let ca_bundle = cfg
         .ca_bundle
         .clone()
         .unwrap_or_else(|| PathBuf::from(EGRESS_TRUST_BUNDLE_PATH));
     let askpass = link_git_askpass(&ax_dir);
-    let mut task_env = default_env(&spec, &ca_bundle, askpass.as_deref());
-    task_env.extend(spec.env.iter().map(|e| (e.name.clone(), e.value.clone())));
-    let guest_env: HashMap<String, String> = task_env.iter().cloned().collect();
+    // Set before any work is taken: a workspace can be set up without a task.
+    // SAFETY: the runner sets its own environment before starting any thread.
+    unsafe { std::env::set_var(WORKSPACE_ENV, rax_api::DEFAULT_WORKSPACE_PATH) };
+    if cfg.await_push {
+        return run_pushed(cfg, port, metadata_port, ca_bundle, shutdown).await;
+    }
 
+    let mut task = cfg.task.clone();
+    if let (Some(prepare), Some(t)) = (&cfg.prepare_task, task.as_ref()) {
+        task = Some(prepare(t.clone(), cfg.workspace.clone())?);
+    }
+    let ws_path = task
+        .as_ref()
+        .map(task_workspace_path)
+        .unwrap_or(rax_api::DEFAULT_WORKSPACE_PATH);
+    let ws_name = task
+        .as_ref()
+        .and_then(|t| t.spec.as_ref())
+        .and_then(|s| s.workspace.as_ref())
+        .map(|w| w.name.clone())
+        .unwrap_or_default();
+    tracing::info!(port, workspace = %ws_name, ws_path, "initializing AX task runner");
+
+    let spec = task
+        .as_ref()
+        .and_then(|t| t.spec.clone())
+        .unwrap_or_default();
+    let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+    let guest_env: HashMap<String, String> = task_env.iter().cloned().collect();
     let server = Server::start(
         port,
-        cfg.task.clone(),
+        task.clone(),
         cfg.workspace.clone(),
         ServerOptions {
-            workspace_path: Some(ws_path.clone()),
+            workspace_path: Some(ws_path.to_owned()),
             log_dir: None,
             metadata_port,
             guest_env,
+            accept_pushes: false,
         },
     )
     .await
     .map_err(|e| format!("starting metadata server: {e}"))?;
     let metadata_url = server.metadata_url();
 
+    let workspace = cfg.workspace.clone();
     let result = supervise(
         &server,
-        cfg.workspace.as_ref(),
-        &spec.commands,
-        &ws_path,
+        &mut cfg,
+        &spec,
+        workspace.as_ref(),
+        ws_path,
         &ws_name,
-        &ax_dir,
         &metadata_url,
         &task_env,
-        cfg.on_command_exit,
+        false,
         shutdown,
     )
     .await;
@@ -206,60 +242,471 @@ pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), 
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn supervise(
-    server: &Server,
-    workspace: Option<&Workspace>,
-    command: &[String],
-    ws_path: &str,
-    ws_name: &str,
-    ax_dir: &std::path::Path,
-    metadata_url: &str,
-    task_env: &[(String, String)],
-    on_exit: Option<Box<dyn FnOnce(CommandExit) + Send>>,
+/// Serves the probe port until the server pushes a task. A pushed workspace
+/// is set up first, so a snapshot of the actor holds the prepared workspace.
+async fn run_pushed(
+    mut cfg: Config,
+    port: u16,
+    metadata_port: u16,
+    ca_bundle: PathBuf,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
-    setup_workspace(workspace, ws_path, ax_dir)
+    tracing::info!(
+        port,
+        "initializing AX task runner; waiting for work from ax-server"
+    );
+    let server = Server::start(
+        port,
+        None,
+        None,
+        ServerOptions {
+            workspace_path: Some(rax_api::DEFAULT_WORKSPACE_PATH.into()),
+            log_dir: None,
+            metadata_port,
+            guest_env: HashMap::new(),
+            accept_pushes: true,
+        },
+    )
+    .await
+    .map_err(|e| format!("starting metadata server: {e}"))?;
+    let mut pushes = server
+        .pushes()
+        .ok_or_else(|| "the push receiver was already taken".to_owned())?;
+    let drop = cfg.drop_privileges.unwrap_or(true) && unsafe { libc::geteuid() } == 0;
+    let ax_dir = cfg
+        .ax_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
+    let askpass = link_git_askpass(&ax_dir);
+    let mut shutdown = std::pin::pin!(shutdown);
+    let result = loop {
+        let push = tokio::select! {
+            _ = &mut shutdown => break Ok(()),
+            push = pushes.recv() => match push {
+                Some(p) => p,
+                None => break Ok(()),
+            },
+        };
+        let Some(task) = push.task else {
+            let ws = push.workspace.clone();
+            tracing::info!(
+                workspace = ws
+                    .as_ref()
+                    .and_then(|w| w.metadata.as_ref())
+                    .map_or("", |m| m.name.as_str()),
+                "setting up pushed workspace"
+            );
+            match setup_workspace(
+                ws.as_ref(),
+                rax_api::DEFAULT_WORKSPACE_PATH,
+                Path::new(DEFAULT_AX_DIR),
+            )
+            .await
+            {
+                Ok(_) => server.set_workspace_check_ready(true),
+                Err(e) => {
+                    tracing::error!(error = %e, "workspace setup failed");
+                    server.set_setup_failed(&e.to_string());
+                }
+            }
+            continue;
+        };
+        tracing::info!(
+            task = task.metadata.as_ref().map_or("", |m| m.name.as_str()),
+            "running pushed task"
+        );
+        let task = match &cfg.prepare_task {
+            Some(prepare) => match prepare(task, push.workspace.clone()) {
+                Ok(t) => t,
+                Err(e) => {
+                    server.set_setup_failed(&format!("preparing task: {e}"));
+                    let _ = tokio::time::timeout(Duration::from_secs(300), &mut shutdown).await;
+                    break Ok(());
+                }
+            },
+            None => task,
+        };
+        let goal = task
+            .spec
+            .as_ref()
+            .and_then(|s| s.goal.as_ref())
+            .map(|g| g.text.clone())
+            .unwrap_or_default();
+        let ws_path = task_workspace_path(&task);
+        let spec = task.spec.clone().unwrap_or_default();
+        let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+        server.set_guest_env(&task_env);
+        server.update_assignment(Some(task.clone()), push.workspace.clone(), goal);
+        let metadata_url = server.metadata_url();
+        let pushed_ws = push.workspace.clone();
+        let out = supervise(
+            &server,
+            &mut cfg,
+            &spec,
+            pushed_ws.as_ref(),
+            ws_path,
+            &task
+                .spec
+                .as_ref()
+                .and_then(|s| s.workspace.as_ref())
+                .map(|w| w.name.clone())
+                .unwrap_or_default(),
+            &metadata_url,
+            &task_env,
+            drop,
+            &mut shutdown,
+        )
+        .await;
+        if let Err(e) = out {
+            tracing::error!(error = %e, "task failed to start");
+            server.set_setup_failed(&e);
+            // Keep the failed sandbox up until the runner is stopped.
+            let _ = (&mut shutdown).await;
+        }
+        break Ok(());
+    };
+    tracing::info!("shutting down metadata server");
+    server.stop().await;
+    result
+}
+
+fn task_environment(
+    spec: &TaskSpec,
+    ca_bundle: &Path,
+    askpass: Option<&Path>,
+    ws_path: &str,
+) -> Vec<(String, String)> {
+    let mut env = default_env(spec, ca_bundle, askpass);
+    env.extend(spec.env.iter().map(|e| (e.name.clone(), e.value.clone())));
+    env.push((WORKSPACE_ENV.into(), ws_path.to_owned()));
+    env
+}
+
+/// The files written for a task's launcher, and the digest of their input.
+struct LauncherFiles {
+    env: Vec<(String, String)>,
+    digest: String,
+}
+
+/// Writes the task's goal, config, the Workspace's MCP servers and the session
+/// ID under `run_dir`, and makes the output file's directory.
+fn write_launcher_files(
+    run_dir: Option<&Path>,
+    ws_path: &str,
+    task: &Task,
+    ws: Option<&Workspace>,
+) -> Result<LauncherFiles, String> {
+    let spec = task.spec.as_ref().cloned().unwrap_or_default();
+    let config = match spec.config.as_ref() {
+        Some(c) => serde_json::to_value(c).map_err(|e| format!("encoding spec.config: {e}"))?,
+        None => serde_json::json!({}),
+    };
+    let mcp = serde_json::json!({
+        "mcpServers": mcp_servers(
+            ws.and_then(|w| w.spec.as_ref()).and_then(|s| s.mcp.as_ref())
+        ),
+    });
+    let files = [
+        (
+            GOAL_FILE_ENV,
+            "goal.md",
+            spec.goal
+                .as_ref()
+                .map(|g| g.text.clone())
+                .unwrap_or_default(),
+        ),
+        (CONFIG_FILE_ENV, "config.json", config.to_string()),
+        (MCP_CONFIG_FILE_ENV, "mcp.json", mcp.to_string()),
+        (SESSION_FILE_ENV, "session-id", spec.session_id.clone()),
+    ];
+    let dir = ensure_run_dir(run_dir)?;
+    let mut out = LauncherFiles {
+        env: Vec::new(),
+        digest: String::new(),
+    };
+    let mut h = Sha256::new();
+    for (env, name, data) in files {
+        let p = dir.join(name);
+        std::fs::write(&p, &data).map_err(|e| format!("writing {}: {e}", p.display()))?;
+        let _ = std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        out.env
+            .push((env.to_owned(), p.to_string_lossy().into_owned()));
+        h.update(format!("{name}={}:{data};", data.len()).as_bytes());
+    }
+    let output = Path::new(ws_path).join(".ax").join("output");
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    }
+    out.env.push((
+        OUTPUT_FILE_ENV.to_owned(),
+        output.to_string_lossy().into_owned(),
+    ));
+    out.digest = hex::encode(h.finalize());
+    Ok(out)
+}
+
+fn ensure_run_dir(run_dir: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(dir) = run_dir {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        return Ok(dir.to_owned());
+    }
+    let default = Path::new(DEFAULT_RUN_DIR);
+    if std::fs::create_dir_all(default).is_ok() {
+        return Ok(default.to_owned());
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    let fallback = std::env::temp_dir().join(format!("rax-run-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&fallback).map_err(|e| format!("creating temp run dir: {e}"))?;
+    Ok(fallback)
+}
+
+/// Converts a workspace's MCP servers, static and from registries, into the
+/// common `mcpServers` object.
+fn mcp_servers(mcp: Option<&McpConfig>) -> BTreeMap<String, serde_json::Value> {
+    let mut all = Vec::new();
+    if let Some(mcp) = mcp {
+        all.extend(mcp.servers.iter().cloned());
+        for registry in &mcp.registries {
+            all.extend(registry.servers.iter().cloned());
+        }
+    }
+    let mut servers = BTreeMap::new();
+    for s in all {
+        if s.name.is_empty() || servers.contains_key(&s.name) {
+            tracing::warn!(
+                name = s.name,
+                "skipping MCP server with a missing or duplicate name"
+            );
+            continue;
+        }
+        if !s.endpoint.is_empty() {
+            servers.insert(
+                s.name.clone(),
+                serde_json::json!({"type": "http", "url": s.endpoint}),
+            );
+        } else if !s.command.is_empty() {
+            servers.insert(
+                s.name.clone(),
+                serde_json::json!({"type": "stdio", "command": s.command, "args": s.args}),
+            );
+        } else {
+            tracing::warn!(
+                name = s.name,
+                "skipping MCP server with neither an endpoint nor a command"
+            );
+        }
+    }
+    servers
+}
+
+/// The launcher command for a task without `spec.commands`, or `None` when
+/// nothing should run.
+fn launcher_command(
+    launcher: &Path,
+    ws_path: &str,
+    task: &Task,
+    files: &LauncherFiles,
+) -> Option<Vec<String>> {
+    if task
+        .spec
+        .as_ref()
+        .and_then(|s| s.goal.as_ref())
+        .is_none_or(|g| g.text.is_empty())
+    {
+        tracing::info!("no task command or goal; serving metadata until stopped");
+        return None;
+    }
+    let mut launcher = launcher.to_owned();
+    if !launcher.is_file() && launcher == Path::new(DEFAULT_LAUNCHER_PATH) {
+        let deprecated = Path::new(DEPRECATED_LAUNCHER_PATH);
+        if deprecated.is_file() {
+            tracing::warn!(
+                launcher = %deprecated.display(),
+                "the image's launcher is at a deprecated path; move it"
+            );
+            launcher = deprecated.to_owned();
+        }
+    }
+    if !launcher.is_file() {
+        tracing::info!(launcher = %launcher.display(), "no task command and no launcher in the image; serving metadata until stopped");
+        return None;
+    }
+    let done = Path::new(ws_path).join(".ax").join(LAUNCHER_DONE_FILE);
+    if let Ok(previous) = std::fs::read_to_string(&done)
+        && previous == files.digest
+    {
+        tracing::info!("launcher already finished for this goal; not starting it again");
+        return None;
+    }
+    Some(vec![launcher.to_string_lossy().into_owned()])
+}
+
+fn mark_launcher_done(ws_path: &str, files: &LauncherFiles) {
+    let p = Path::new(ws_path).join(".ax").join(LAUNCHER_DONE_FILE);
+    if let Err(e) = std::fs::write(&p, &files.digest) {
+        tracing::warn!(path = %p.display(), error = %e, "failed to record that the launcher finished");
+    }
+}
+
+fn task_workspace_path(task: &Task) -> &str {
+    task.spec
+        .as_ref()
+        .map(|s| s.workspace_path())
+        .unwrap_or(rax_api::DEFAULT_WORKSPACE_PATH)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn supervise(
+    _server: &Server,
+    cfg: &mut Config,
+    spec: &TaskSpec,
+    workspace: Option<&Workspace>,
+    ws_path: &str,
+    ws_name: &str,
+    metadata_url: &str,
+    task_env: &[(String, String)],
+    drop: bool,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    let ax_dir = cfg
+        .ax_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
+    setup_workspace(workspace, ws_path, &ax_dir)
         .await
         .map_err(|e| format!("setting up workspace {ws_name:?}: {e}"))?;
-    server.set_workspace_ready(true);
+    _server.set_workspace_ready(true);
+    _server.set_workspace_check_ready(true);
     tracing::info!(path = ws_path, "workspace maiden run setup marked ready");
 
-    let Some((program, args)) = command.split_first() else {
-        tracing::info!("no task command specified; serving metadata until stopped");
-        shutdown.await;
+    let on_exit = cfg.on_command_exit.take();
+    let task = cfg.task.clone().unwrap_or_default();
+    let mut command = spec.commands.clone();
+    let launched = command.is_empty();
+    let files = write_launcher_files(cfg.run_dir.as_deref(), ws_path, &task, workspace);
+    let mut file_env = Vec::new();
+    match files {
+        Err(e) if launched && !spec.goal.as_ref().is_none_or(|g| g.text.is_empty()) => {
+            return Err(format!("writing the launcher's files: {e}"));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to write the launcher contract files; the command runs without them")
+        }
+        Ok(files) => {
+            if launched {
+                let launcher = cfg
+                    .launcher_path
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_LAUNCHER_PATH));
+                command = launcher_command(&launcher, ws_path, &task, &files).unwrap_or_default();
+                if !command.is_empty() {
+                    file_env = files.env.clone();
+                }
+            } else {
+                file_env = files.env.clone();
+            }
+            if command.is_empty() {
+                let _ = shutdown.await;
+                return Ok(());
+            }
+            let done = files;
+            return run_command(
+                &command,
+                ws_path,
+                metadata_url,
+                task_env,
+                &file_env,
+                drop,
+                launched.then_some(done),
+                on_exit,
+                shutdown,
+            )
+            .await
+            .map(|_| ());
+        }
+    }
+    if command.is_empty() {
+        let _ = shutdown.await;
         return Ok(());
-    };
+    }
+    run_command(
+        &command,
+        ws_path,
+        metadata_url,
+        task_env,
+        &file_env,
+        drop,
+        None,
+        on_exit,
+        shutdown,
+    )
+    .await
+    .map(|_| ())
+}
 
-    let mut child = Command::new(program)
-        .args(args)
+#[allow(clippy::too_many_arguments)]
+async fn run_command(
+    command: &[String],
+    ws_path: &str,
+    metadata_url: &str,
+    task_env: &[(String, String)],
+    file_env: &[(String, String)],
+    drop: bool,
+    launched_files: Option<LauncherFiles>,
+    on_exit: Option<Box<dyn FnOnce(CommandExit) + Send + Sync>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<ExitStatus, String> {
+    let (program, args) = command
+        .split_first()
+        .ok_or_else(|| "empty command".to_owned())?;
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(ws_path)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .env("AX_METADATA_URL", metadata_url)
         .envs(task_env.iter().cloned())
+        .envs(file_env.iter().cloned())
         // Its own group, so shutdown signals the command and everything it
         // started.
-        .process_group(0)
+        .process_group(0);
+    if drop {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(ws_path, std::fs::Permissions::from_mode(0o777));
+        cmd.uid(1000).gid(1000);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("starting task command {command:?}: {e}"))?;
     let pid = child.id().map_or(0, |p| p as i32);
     tracing::info!(pid, ?command, "started task command");
 
-    tokio::pin!(shutdown);
+    let mut shutdown = std::pin::pin!(shutdown);
+    let mut on_exit = on_exit;
+    let status;
     tokio::select! {
-        status = child.wait() => {
-            report_exit(pid, status, on_exit);
-            // Keep the sandbox up and inspectable until told to stop.
+        result = child.wait() => {
+            status = result.map_err(|e| e.to_string())?;
+            report_exit(pid, Ok(status), on_exit.take());
+            if let Some(files) = &launched_files
+                && status.success()
+            {
+                mark_launcher_done(ws_path, files);
+            }
             shutdown.await;
         }
         _ = &mut shutdown => {
-            let status = stop_command(&mut child, pid).await;
-            report_exit(pid, status, on_exit);
+            let out = stop_command(&mut child, pid).await.map_err(|e| e.to_string())?;
+            report_exit(pid, Ok(out), on_exit.take());
+            status = out;
         }
     }
-    Ok(())
+    Ok(status)
 }
 
 /// Sends SIGTERM to the command's group, then SIGKILL if it is still running
@@ -282,7 +729,7 @@ async fn stop_command(child: &mut Child, pid: i32) -> std::io::Result<ExitStatus
 fn report_exit(
     pid: i32,
     status: std::io::Result<ExitStatus>,
-    on_exit: Option<Box<dyn FnOnce(CommandExit) + Send>>,
+    on_exit: Option<Box<dyn FnOnce(CommandExit) + Send + Sync>>,
 ) {
     let exit = match status {
         Ok(s) => CommandExit {

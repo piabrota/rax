@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use rax_server::controller::{ControllerOptions, SubstrateActors, TaskReconciler};
+use rax_server::controller::{
+    ControllerOptions, HttpSetupRunner, SubstrateActors, TaskReconciler, WorkspaceManager,
+};
 use rax_server::pods::{KubeClient, PodOptions, PodRunner};
 use rax_server::{AxService, ServerOptions, router, telemetry};
 use rax_store::{
@@ -60,17 +62,18 @@ struct Args {
     #[arg(long)]
     substrate_plaintext: bool,
 
-    /// Default Substrate ActorTemplate, as `name` or `atespace/name`.
-    #[arg(long, default_value = "default-template")]
-    template: String,
+    /// Agent Substrate router (atenet-router) base URL, no trailing slash.
+    #[arg(
+        long,
+        default_value = "https://atenet-router.ate-system.svc.cluster.local:443"
+    )]
+    router_url: String,
 
-    /// Atespace of the default ActorTemplate.
-    #[arg(long, default_value = rax_api::DEFAULT_SYSTEM_NAMESPACE)]
-    template_atespace: String,
-
-    /// Container image for tasks that do not set spec.profile.image.
-    #[arg(long, env = "AX_DEFAULT_TASK_IMAGE", default_value = rax_api::DEFAULT_TASK_IMAGE)]
-    default_task_image: String,
+    /// Digest-pinned runner volume image to mount read-only into task
+    /// containers and run the runner from. Empty runs the runner baked into
+    /// the task image.
+    #[arg(long, env = "AX_RUNNER_VOLUME_IMAGE", default_value = "")]
+    runner_volume_image: String,
 
     /// Where tasks run: `substrate` (AX's actors on Agent Substrate) or `pod`
     /// (one Kubernetes pod per run, in --pod-namespace, for clusters without
@@ -160,20 +163,16 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
     };
 
     let mut opts = ServerOptions {
-        locker: Some(locker),
+        locker: Some(locker.clone()),
         ..Default::default()
     };
     if args.runner == "pod" {
-        tracing::info!(
-            namespace = args.pod_namespace,
-            default_task_image = args.default_task_image,
-            "running tasks as pods"
-        );
+        tracing::info!(namespace = args.pod_namespace, "running tasks as pods");
         let runner = Arc::new(PodRunner::new(
             KubeClient::in_cluster().map_err(|e| format!("the Kubernetes API: {e}"))?,
             PodOptions {
                 namespace: args.pod_namespace,
-                default_task_image: args.default_task_image,
+                default_task_image: String::new(),
                 env_from_secrets: args.pod_env_from_secrets,
                 service_account: args.pod_service_account,
                 default_cpu_limit: args.pod_cpu_limit,
@@ -187,8 +186,8 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
 
     tracing::info!(
         substrate_endpoint = args.substrate_endpoint,
-        template = args.template,
-        default_task_image = args.default_task_image,
+        router_url = args.router_url,
+        runner_volume_image = args.runner_volume_image,
         "connecting to substrate"
     );
     let client = rax_substrate::Client::connect(ClientOptions {
@@ -204,15 +203,25 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
     let reconciler = TaskReconciler::new(
         client.clone(),
         ControllerOptions {
-            default_template: args.template,
-            default_template_atespace: args.template_atespace,
-            default_task_image: args.default_task_image,
-            router_addr: std::env::var("ATENET_ROUTER_ADDR").unwrap_or_default(),
+            router_url: args.router_url.clone(),
+            runner_volume_image: args.runner_volume_image.clone(),
             ..Default::default()
         },
     );
+    let workspaces = Arc::new(WorkspaceManager::new(
+        client.clone(),
+        locker.clone(),
+        Some(store.clone()),
+        Some(Arc::new(HttpSetupRunner::new(
+            rax_substrate::probe::HttpProbe::default(),
+            args.router_url.clone(),
+        ))),
+        args.runner_volume_image.clone(),
+    ));
+    let reconciler = reconciler.with_workspaces(workspaces.clone(), store.clone());
     opts.reconciler = Some(Arc::new(reconciler));
     opts.actors = Some(Arc::new(SubstrateActors::new(client)));
+    opts.workspaces = Some(workspaces);
     serve(&args.addr, AxService::new(store, opts)).await
 }
 

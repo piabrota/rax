@@ -24,6 +24,7 @@ option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
 message Model {
   string api_version = 1;
   string kind = 2;
+  // +k8s:required
   ObjectMeta metadata = 3;
   ModelSpec spec = 4;
 }
@@ -52,13 +53,22 @@ message GetModelRequest {
 
 message ListModelsRequest {
   string atespace = 1;
+  // Maximum number of models to return; the server may return fewer. If unset,
+  // at most 50 are returned. Values above 1000 are coerced to 1000.
+  int32 page_size = 2;
+  // Page token from a previous ListModels response. Leave empty for the first
+  // page.
+  string page_token = 3;
 }
 
 message ListModelsResponse {
   repeated Model models = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
 }
 
 message UpdateModelRequest {
+  // +k8s:required
   Model model = 1;
 }
 
@@ -66,5 +76,3 @@ message DeleteModelRequest {
   string atespace = 1;
   string name = 2;
 }
-
-message DeleteModelResponse {}

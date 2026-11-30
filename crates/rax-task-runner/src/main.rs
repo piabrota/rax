@@ -28,6 +28,12 @@ struct Args {
     /// Read the Workspace YAML from this file instead of AX_WORKSPACE_YAML.
     #[arg(long)]
     workspace_file: Option<PathBuf>,
+    /// Where the launcher's goal, config, MCP and session files are written.
+    #[arg(long)]
+    run_dir: Option<PathBuf>,
+    /// The image's launcher, started when a task has a goal but no commands.
+    #[arg(long)]
+    launcher: Option<PathBuf>,
 }
 
 /// Go's flag package takes `-name` as well as `--name`; so does this, for
@@ -77,11 +83,16 @@ async fn main() {
             _ = int.recv() => {}
         }
     };
+    let await_push =
+        task.is_none() && args.task_file.is_none() && std::env::var_os("AX_TASK_YAML").is_none();
     let cfg = runner::Config {
         port: args.port,
         metadata_port: args.metadata_port,
         task,
         workspace,
+        run_dir: args.run_dir,
+        launcher_path: args.launcher,
+        await_push,
         ..Default::default()
     };
     if let Err(e) = runner::run(cfg, shutdown).await {

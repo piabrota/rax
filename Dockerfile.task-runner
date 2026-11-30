@@ -1,7 +1,7 @@
 # rax-task-runner image, built from this checkout. It is a drop-in
-# replacement for AX's ax-task-runner image: the same base and tools, and the
-# runner at /usr/local/bin/ax-task-runner, where Substrate actor templates
-# expect it.
+# replacement for AX's ax-runner image: the same base and tools, and the
+# runner at /usr/local/bin/ax-runner, where Substrate actor templates expect
+# it (ax-task-runner remains an alias for older manifests).
 #
 #   docker build -f Dockerfile.task-runner -t rax-task-runner .
 
@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     procps \
     bash \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /rax-task-runner /usr/local/bin/ax-task-runner
-RUN ln -s ax-task-runner /usr/local/bin/rax-task-runner
-ENTRYPOINT ["/usr/local/bin/ax-task-runner"]
+COPY --from=build /rax-task-runner /usr/local/bin/ax-runner
+RUN ln -s ax-runner /usr/local/bin/rax-task-runner \
+    && ln -s ax-runner /usr/local/bin/ax-task-runner
+ENTRYPOINT ["/usr/local/bin/ax-runner"]

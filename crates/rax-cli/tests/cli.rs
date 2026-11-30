@@ -91,7 +91,11 @@ async fn apply_atespace() {
             if !manifest_ns.is_empty() {
                 manifest.push_str(&format!("  atespace: {manifest_ns:?}\n"));
             }
-            manifest.push_str("spec: {}\n");
+            if kind == "Task" {
+                manifest.push_str("spec:\n  profile:\n    image: img\n");
+            } else {
+                manifest.push_str("spec: {}\n");
+            }
             let path = write(env.home.path(), &manifest);
             let mut args = vec!["apply", "-f", &path];
             args.extend_from_slice(flags);
@@ -251,7 +255,7 @@ async fn apply_immutable_and_empty_documents() {
     );
     let changed = write(
         env.home.path(),
-        &FIRST.replace("spec: {}", "spec:\n  setup:\n    skills:\n      path: /s"),
+        &FIRST.replace("spec: {}", "spec:\n  mcp:\n    servers: []\n"),
     );
     let (code, out, err) = rax(&env, &["apply", "-f", &changed]);
     assert_eq!((code, out.as_str()), (1, ""));
@@ -350,6 +354,8 @@ kind: Workspace
 metadata:
   name: ws
 spec:
+  profile:
+    image: img
   setup:
     git:
     - name: origin
@@ -412,7 +418,7 @@ spec:
     let (_, out, _) = rax(&env, &["describe", "workspace", "ws"]);
     assert_eq!(
         out,
-        "Name:         ws\nAtespace:     default\nGit Repositories:\n  - origin (https://example.com/r.git, ref: main)\nSkills Path:  /workspace/.agents/skills\nMCP Servers:\n  - local-mcp: http://localhost:9000\n"
+        "Name:         ws\nAtespace:     default\nImage:        img\nGit Repositories:\n  - origin (https://example.com/r.git, ref: main)\nSkills Path:  /workspace/.agents/skills\nMCP Servers:\n  - local-mcp: http://localhost:9000\n"
     );
     let (_, out, _) = rax(&env, &["describe", "gateway", "gw"]);
     assert_eq!(
@@ -476,7 +482,10 @@ fn offline_commands() {
         )
     };
     let (code, out, _) = run(&["version"]);
-    assert_eq!((code, out.as_str()), (0, "rax version v1alpha1\n"));
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "rax version dev (API v1alpha1)\n")
+    );
     assert!(out.contains("ax version"));
     let (code, out, _) = run(&[]);
     assert_eq!(code, 1);
