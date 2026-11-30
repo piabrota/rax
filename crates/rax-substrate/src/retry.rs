@@ -141,7 +141,7 @@ mod tests {
         for (code, want) in [
             (Code::Unavailable, true),
             (Code::DeadlineExceeded, true),
-            (Code::Aborted, false),
+            (Code::Aborted, true),
             (Code::InvalidArgument, false),
             (Code::NotFound, false),
         ] {

@@ -54,7 +54,10 @@ impl Error {
     /// Reports whether the call is worth retrying: Substrate was unreachable or
     /// too slow, rather than refusing the request.
     pub fn is_transient(&self) -> bool {
-        matches!(self.code(), Code::Unavailable | Code::DeadlineExceeded)
+        matches!(
+            self.code(),
+            Code::Unavailable | Code::DeadlineExceeded | Code::Aborted
+        )
     }
 
     /// Adds outer context, as in "ensuring actor: creating actor a/b: ...".

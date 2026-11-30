@@ -123,5 +123,8 @@ pub trait Reconciler: Send + Sync {
 /// Reports whether a Substrate error is worth retrying: Substrate was
 /// unreachable or too slow, rather than refusing the request.
 pub fn is_transient(status: &Status) -> bool {
-    matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded)
+    matches!(
+        status.code(),
+        Code::Unavailable | Code::DeadlineExceeded | Code::Aborted
+    )
 }
