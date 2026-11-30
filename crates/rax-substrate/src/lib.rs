@@ -20,7 +20,7 @@ pub use client::{Client, ClientOptions, DEFAULT_TARGET, TokenInterceptor, worker
 pub use retry::RetryPolicy;
 pub use template::{
     DEFAULT_CPU_MILLICORES, DEFAULT_GUEST_COMMAND, DEFAULT_MEMORY_BYTES, build_actor_template,
-    resource_limits,
+    mount_runner_volume, resource_limits,
 };
 
 use tonic::{Code, Status};
@@ -54,7 +54,10 @@ impl Error {
     /// Reports whether the call is worth retrying: Substrate was unreachable or
     /// too slow, rather than refusing the request.
     pub fn is_transient(&self) -> bool {
-        matches!(self.code(), Code::Unavailable | Code::DeadlineExceeded)
+        matches!(
+            self.code(),
+            Code::Unavailable | Code::DeadlineExceeded | Code::Aborted
+        )
     }
 
     /// Adds outer context, as in "ensuring actor: creating actor a/b: ...".

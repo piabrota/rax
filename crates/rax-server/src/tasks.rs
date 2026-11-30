@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use pbjson_types::Timestamp;
-use rax_api::v1alpha1::{Condition, StatusDetail, Task, TaskState, TaskStatus, TaskStatusReason};
-use rax_api::{condition, is_ax_task_state, reason};
+use rax_api::v1alpha1::{Condition, Task, TaskState, TaskStatus};
+use rax_api::{condition, reason};
 use rax_store::{Result, TaskStore};
 use tonic::Status;
 
@@ -100,18 +100,6 @@ impl Tasks {
             .await
     }
 
-    /// Sets or clears metadata.deleteTime on the task's record.
-    pub async fn set_delete_time(
-        &self,
-        atespace: &str,
-        name: &str,
-        delete_time: Option<Timestamp>,
-    ) -> Result<()> {
-        self.store
-            .set_task_delete_time(atespace, name, delete_time)
-            .await
-    }
-
     /// Returns a task as stored, without its Substrate-owned status.
     pub async fn get_stored(&self, atespace: &str, name: &str) -> Result<Task> {
         self.store.get_task(atespace, name).await
@@ -166,10 +154,9 @@ fn task_name(t: &Task) -> &str {
 }
 
 /// Overlays the actor's state on the task's status: actor name, actor UID,
-/// and, unless the state is one of AX's own or deletion is in progress, the
-/// state and Ready condition. `actor` is `Ok(None)` when the task has no
-/// actor, and an error when the actor could not be looked up, in which case
-/// Ready is reported as Unknown.
+/// state, and, unless deletion is in progress, the Ready condition. `actor` is
+/// `Ok(None)` when the task has no actor, and an error when the actor could
+/// not be looked up.
 pub(crate) fn set_actor_status(task: &mut Task, actor: Result<Option<&Actor>, &Status>) {
     let terminating = task
         .metadata
@@ -179,7 +166,6 @@ pub(crate) fn set_actor_status(task: &mut Task, actor: Result<Option<&Actor>, &S
     let st = task.status.get_or_insert_with(Default::default);
     st.actor.clear();
     st.actor_uid.clear();
-    let ax_state = is_ax_task_state(st.state());
     let deleting =
         |st: &mut TaskStatus| set_ready(st, "False", reason::TERMINATING, "Task is being deleted");
 
@@ -189,38 +175,28 @@ pub(crate) fn set_actor_status(task: &mut Task, actor: Result<Option<&Actor>, &S
             if terminating {
                 return deleting(st);
             }
-            if !ax_state {
-                st.set_state(TaskState::Unspecified);
-                set_ready(st, "Unknown", reason::SUBSTRATE_UNAVAILABLE, e.message());
-            }
+            st.set_state(TaskState::Unspecified);
         }
-        // A task that finished provisioning always has an actor, so a missing
-        // one was removed outside AX.
+        // A task is stored only once its actor exists, so a missing actor was
+        // removed outside AX.
         Ok(None) => {
             if terminating {
                 return deleting(st);
             }
-            if !ax_state {
-                st.set_state(TaskState::Failed);
-                set_ready(
-                    st,
-                    "False",
-                    reason::ACTOR_NOT_FOUND,
-                    "The task's actor no longer exists on Substrate",
-                );
-            }
+            st.set_state(TaskState::Unspecified);
+            set_ready(
+                st,
+                "False",
+                reason::ACTOR_NOT_FOUND,
+                "The task's actor no longer exists on Substrate",
+            );
         }
         Ok(Some(actor)) => {
             st.actor = actor.name.clone();
             st.actor_uid = actor.uid.clone();
             if terminating {
-                if !ax_state {
-                    st.set_state(actor_task_state(actor.state).0);
-                }
+                st.set_state(actor_task_state(actor.state).0);
                 return deleting(st);
-            }
-            if ax_state {
-                return;
             }
             let (state, ready_reason) = actor_task_state(actor.state);
             st.set_state(state);
@@ -261,12 +237,6 @@ pub(crate) fn set_actor_status(task: &mut Task, actor: Result<Option<&Actor>, &S
                     } else {
                         actor.crash_message.clone()
                     };
-                    if actor.state == ActorState::Crashed && st.status_detail.is_none() {
-                        st.status_detail = Some(StatusDetail {
-                            reason: TaskStatusReason::SandboxCrashed.into(),
-                            detail: message.clone(),
-                        });
-                    }
                     set_ready(st, "False", ready_reason, &message);
                 }
             }
@@ -283,16 +253,16 @@ fn task_name_of(task: &Task) -> String {
     )
 }
 
-/// Maps an actor's state to the task's state and the reason of its Ready
-/// condition.
+/// Maps an actor's state to the task's state, which has the same names, and
+/// the reason of its Ready condition.
 fn actor_task_state(state: ActorState) -> (TaskState, &'static str) {
     match state {
-        ActorState::Running => (TaskState::Working, reason::TASK_RUNNING),
-        ActorState::Resuming | ActorState::Reverting => (TaskState::Queued, reason::RESUMING),
+        ActorState::Running => (TaskState::Running, reason::TASK_RUNNING),
+        ActorState::Resuming | ActorState::Reverting => (TaskState::Resuming, reason::RESUMING),
         ActorState::Suspending => (TaskState::Suspending, reason::SUSPENDING),
         ActorState::Suspended => (TaskState::Suspended, reason::SUSPENDED),
-        ActorState::Crashed => (TaskState::Failed, reason::FAILED),
-        ActorState::Deleting => (TaskState::Unspecified, reason::TERMINATING),
+        ActorState::Crashed => (TaskState::Crashed, reason::SANDBOX_CRASHED),
+        ActorState::Deleting => (TaskState::Deleting, reason::TERMINATING),
         ActorState::Unspecified | ActorState::Other(_) => (TaskState::Unspecified, reason::UNKNOWN),
     }
 }
@@ -329,18 +299,15 @@ fn set_ready(st: &mut TaskStatus, status: &str, reason: &str, message: &str) {
     });
 }
 
-/// Returns the part of a task's status that AX owns and stores. The actor,
-/// its UID, and the state, status detail and Ready condition that follow from
-/// the actor's live state are dropped.
+/// Returns the part of a task's status that AX owns and stores. The actor, its
+/// UID, the state and the Ready condition, which follow from the actor's live
+/// state, are dropped.
 pub(crate) fn stored_status(st: Option<&TaskStatus>) -> TaskStatus {
     let mut out = st.cloned().unwrap_or_default();
     out.actor.clear();
     out.actor_uid.clear();
-    if !is_ax_task_state(out.state()) {
-        out.set_state(TaskState::Unspecified);
-        out.status_detail = None;
-        out.conditions.retain(|c| c.r#type != condition::READY);
-    }
+    out.set_state(TaskState::Unspecified);
+    out.conditions.retain(|c| c.r#type != condition::READY);
     out
 }
 
@@ -359,19 +326,17 @@ pub(crate) mod tests {
         }
     }
 
-    fn stored_task(name: &str, state: TaskState, conditions: Vec<Condition>) -> Task {
-        let mut status = TaskStatus {
-            conditions,
-            ..Default::default()
-        };
-        status.set_state(state);
+    fn stored_task(name: &str, conditions: Vec<Condition>) -> Task {
         Task {
             metadata: Some(ObjectMeta {
                 name: name.into(),
                 atespace: "default".into(),
                 ..Default::default()
             }),
-            status: Some(status),
+            status: Some(TaskStatus {
+                conditions,
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -405,19 +370,16 @@ pub(crate) mod tests {
         type Case<'a> = (Task, Option<Actor>, TaskState, &'a str, &'a str, &'a str);
         #[rustfmt::skip]
         let cases: Vec<Case> = vec![
-            (stored_task("running", T::Unspecified, ws_ready()), Some(actor("running", Running)), T::Working, "running", "True", reason::TASK_RUNNING),
-            (stored_task("setting-up", T::Unspecified, vec![]), Some(actor("setting-up", Running)), T::Working, "setting-up", "False", reason::WORKSPACE_INITIALIZING),
-            (stored_task("suspended", T::Unspecified, ws_ready()), Some(actor("suspended", Suspended)), T::Suspended, "suspended", "False", reason::SUSPENDED),
-            (stored_task("crashed", T::Unspecified, vec![]), Some(crashed.clone()), T::Failed, "crashed", "False", reason::FAILED),
-            (stored_task("reverting", T::Unspecified, vec![]), Some(actor("reverting", Reverting)), T::Queued, "reverting", "False", reason::RESUMING),
-            (stored_task("suspending", T::Unspecified, vec![]), Some(actor("suspending", Suspending)), T::Suspending, "suspending", "False", reason::SUSPENDING),
-            (stored_task("deleting", T::Unspecified, vec![]), Some(actor("deleting", Deleting)), T::Unspecified, "deleting", "False", reason::TERMINATING),
-            (stored_task("odd", T::Unspecified, vec![]), Some(actor("odd", Unspecified)), T::Unspecified, "odd", "Unknown", reason::UNKNOWN),
+            (stored_task("running", ws_ready()), Some(actor("running", Running)), T::Running, "running", "True", reason::TASK_RUNNING),
+            (stored_task("setting-up", vec![]), Some(actor("setting-up", Running)), T::Running, "setting-up", "False", reason::WORKSPACE_INITIALIZING),
+            (stored_task("suspended", ws_ready()), Some(actor("suspended", Suspended)), T::Suspended, "suspended", "False", reason::SUSPENDED),
+            (stored_task("crashed", vec![]), Some(crashed.clone()), T::Crashed, "crashed", "False", reason::SANDBOX_CRASHED),
+            (stored_task("reverting", vec![]), Some(actor("reverting", Reverting)), T::Resuming, "reverting", "False", reason::RESUMING),
+            (stored_task("suspending", vec![]), Some(actor("suspending", Suspending)), T::Suspending, "suspending", "False", reason::SUSPENDING),
+            (stored_task("deleting", vec![]), Some(actor("deleting", Deleting)), T::Deleting, "deleting", "False", reason::TERMINATING),
+            (stored_task("odd", vec![]), Some(actor("odd", Unspecified)), T::Unspecified, "odd", "Unknown", reason::UNKNOWN),
             // The actor was removed outside AX.
-            (stored_task("gone", T::Unspecified, vec![]), None, T::Failed, "", "False", reason::ACTOR_NOT_FOUND),
-            // States that describe AX's own work are kept, and so is their Ready reason.
-            (stored_task("failed", T::Failed, vec![cond("Ready", "False", reason::ACTOR_RESUME_FAILED)]), Some(actor("failed", Suspended)), T::Failed, "failed", "False", reason::ACTOR_RESUME_FAILED),
-            (stored_task("not-yet", T::Queued, vec![]), None, T::Queued, "", "", ""),
+            (stored_task("gone", vec![]), None, T::Unspecified, "", "False", reason::ACTOR_NOT_FOUND),
         ];
         for (mut task, a, want_state, want_actor, want_ready, want_reason) in cases {
             let name = task_name(&task).to_owned();
@@ -439,15 +401,12 @@ pub(crate) mod tests {
             );
         }
 
-        // A crash is reported in the Ready message and the status detail.
-        let mut task = stored_task("crashed", T::Unspecified, vec![]);
+        // A crash is reported in the Ready message.
+        let mut task = stored_task("crashed", vec![]);
         set_actor_status(&mut task, Ok(Some(&crashed)));
         assert_eq!(ready(&task).unwrap().message, "OOMKilled");
-        let detail = task.status.as_ref().unwrap().status_detail.clone().unwrap();
-        assert_eq!(detail.reason(), TaskStatusReason::SandboxCrashed);
-        assert_eq!(detail.detail, "OOMKilled");
 
-        let mut task = stored_task("suspended", T::Unspecified, vec![]);
+        let mut task = stored_task("suspended", vec![]);
         set_actor_status(&mut task, Ok(Some(&actor("suspended", Suspended))));
         assert_eq!(ready(&task).unwrap().message, "Actor is suspended");
         let first = ready(&task).unwrap().update_time;
@@ -463,19 +422,14 @@ pub(crate) mod tests {
     #[test]
     fn substrate_error_reports_unknown() {
         let err = Status::permission_denied("denied");
-        let mut task = stored_task("a", TaskState::Unspecified, vec![]);
-        let mut terminating = stored_task("b", TaskState::Unspecified, vec![]);
+        let mut task = stored_task("a", vec![]);
+        let mut terminating = stored_task("b", vec![]);
         terminating.metadata.as_mut().unwrap().delete_time = Some(now());
         set_actor_status(&mut task, Err(&err));
         set_actor_status(&mut terminating, Err(&err));
         assert_eq!(
             task.status.as_ref().unwrap().state(),
             TaskState::Unspecified
-        );
-        let c = ready(&task).unwrap();
-        assert_eq!(
-            (c.status.as_str(), c.reason.as_str()),
-            ("Unknown", reason::SUBSTRATE_UNAVAILABLE)
         );
         assert_eq!(rax_api::format_task_state(&terminating), "Terminating");
         let c = ready(&terminating).unwrap();
@@ -500,7 +454,7 @@ pub(crate) mod tests {
             ("missing actor", Ok(None), ""),
             ("unreachable substrate", Err(&err), ""),
         ] {
-            let mut task = stored_task("a", TaskState::Unspecified, vec![]);
+            let mut task = stored_task("a", vec![]);
             task.status.as_mut().unwrap().actor_uid = "uid-old".into();
             set_actor_status(&mut task, a);
             assert_eq!(task.status.unwrap().actor_uid, want, "{name}");
@@ -508,34 +462,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stored_status_keeps_only_ax_state() {
+    fn stored_status_keeps_only_ax_fields() {
         let mut input = TaskStatus {
-            attempt: 1,
             actor: "actor".into(),
             actor_uid: "uid".into(),
-            status_detail: Some(StatusDetail::default()),
+            ate_template: Some(rax_api::v1alpha1::ObjectRef {
+                name: "ax-1".into(),
+                atespace: "default".into(),
+            }),
+            resolved_argv: vec!["sh".into()],
             conditions: vec![cond("Ready", "", ""), cond("WorkspaceReady", "", "")],
             ..Default::default()
         };
-        input.set_state(TaskState::Working);
+        input.set_state(TaskState::Running);
         let got = stored_status(Some(&input));
-        assert_eq!(got.attempt, 1);
         assert_eq!(got.state(), TaskState::Unspecified);
         assert!(got.actor.is_empty() && got.actor_uid.is_empty());
-        assert!(got.status_detail.is_none());
+        assert_eq!(got.resolved_argv, ["sh"]);
+        assert_eq!(got.ate_template.unwrap().name, "ax-1");
         assert_eq!(got.conditions.len(), 1);
         assert_eq!(got.conditions[0].r#type, "WorkspaceReady");
-
-        let mut input = TaskStatus {
-            status_detail: Some(StatusDetail::default()),
-            conditions: vec![cond("Ready", "", "")],
-            ..Default::default()
-        };
-        input.set_state(TaskState::Failed);
-        let got = stored_status(Some(&input));
-        assert_eq!(got.state(), TaskState::Failed);
-        assert!(got.status_detail.is_some());
-        assert_eq!(got.conditions.len(), 1);
         assert_eq!(stored_status(None), TaskStatus::default());
     }
 }

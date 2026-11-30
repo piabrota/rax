@@ -19,7 +19,7 @@ use crate::ateapi::{
     GetActorEgressPolicyRequest, GetActorRequest, GetActorTemplateRequest, GetTagRequest,
     ListActorTemplatesRequest, ListActorsRequest, ListOptions, ListTagsRequest, ObjectRef,
     ResourceMetadata, ResourceRequirements, ResumeActorRequest, RevertActorRequest,
-    SuspendActorRequest, Tag, TagScope,
+    SuspendActorRequest, SuspendOptions, Tag, TagScope,
 };
 use crate::tls::{self, Connector, TlsOptions};
 use crate::{Error, Result, RetryPolicy, build_actor_template};
@@ -477,11 +477,39 @@ impl Client {
         Ok((actor, ip))
     }
 
-    /// Suspends the actor, which snapshots its state.
+    /// Suspends the actor, which snapshots its state. Substrate acknowledges
+    /// before the durable snapshot is uploaded.
     pub async fn suspend_actor(&self, atespace: &str, name: &str) -> Result<()> {
+        self.suspend_actor_with(atespace, name, None).await
+    }
+
+    /// Suspends the actor and waits until its durable snapshot is complete,
+    /// which a setup actor needs before it is tagged and deleted.
+    pub async fn suspend_actor_and_wait_for_snapshot(
+        &self,
+        atespace: &str,
+        name: &str,
+    ) -> Result<()> {
+        use crate::ateapi::DurabilityMode;
+        self.suspend_actor_with(
+            atespace,
+            name,
+            Some(SuspendOptions {
+                mode: DurabilityMode::Synchronous as i32,
+            }),
+        )
+        .await
+    }
+
+    async fn suspend_actor_with(
+        &self,
+        atespace: &str,
+        name: &str,
+        options: Option<SuspendOptions>,
+    ) -> Result<()> {
         let req = SuspendActorRequest {
             actor: objref(atespace, name),
-            options: None,
+            options,
         };
         self.call(
             "SuspendActor",

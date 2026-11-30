@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace};
+use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
 
 use crate::{
     ResourceStore, Result, StoreError, TaskStore, all_atespaces, default_atespace, meta_key,
@@ -54,9 +54,11 @@ impl<T: Clone> Table<T> {
         }
     }
 
-    fn delete(&mut self, atespace: &str, name: &str) {
+    /// Removes a row, reporting whether it was there.
+    fn delete(&mut self, atespace: &str, name: &str) -> bool {
         self.rows
-            .remove(&(default_atespace(atespace).to_owned(), name.to_owned()));
+            .remove(&(default_atespace(atespace).to_owned(), name.to_owned()))
+            .is_some()
     }
 }
 
@@ -99,7 +101,9 @@ impl TaskStore for MemoryStore {
         prepare_task(task)?;
         let key = meta_key(&task.metadata);
         self.with(|s| {
-            let seq = s.next_seq();
+            // Tasks are immutable, and a replaced task keeps its place in lists.
+            let existing = s.tasks.rows.get(&key).map(|(seq, _)| *seq);
+            let seq = existing.unwrap_or_else(|| s.next_seq());
             s.tasks.rows.insert(key, (seq, task.clone()));
         });
         Ok(())
@@ -123,22 +127,6 @@ impl TaskStore for MemoryStore {
             let key = (default_atespace(atespace).to_owned(), name.to_owned());
             let (_, task) = s.tasks.rows.get_mut(&key).ok_or(StoreError::NotFound)?;
             task.status = Some(status);
-            Ok(())
-        })
-    }
-
-    async fn set_task_delete_time(
-        &self,
-        atespace: &str,
-        name: &str,
-        delete_time: Option<pbjson_types::Timestamp>,
-    ) -> Result<()> {
-        self.with(|s| {
-            let key = (default_atespace(atespace).to_owned(), name.to_owned());
-            let (_, task) = s.tasks.rows.get_mut(&key).ok_or(StoreError::NotFound)?;
-            task.metadata
-                .get_or_insert_with(Default::default)
-                .delete_time = delete_time;
             Ok(())
         })
     }
@@ -172,6 +160,24 @@ impl ResourceStore for MemoryStore {
         offset: i64,
     ) -> Result<Vec<Workspace>> {
         Ok(self.with(|s| s.workspaces.list(atespace, page_limit(limit), offset)))
+    }
+
+    async fn update_workspace_status(
+        &self,
+        atespace: &str,
+        name: &str,
+        status: WorkspaceStatus,
+    ) -> Result<()> {
+        self.with(|s| {
+            let key = (default_atespace(atespace).to_owned(), name.to_owned());
+            let (_, ws) = s
+                .workspaces
+                .rows
+                .get_mut(&key)
+                .ok_or(StoreError::NotFound)?;
+            ws.status = Some(status);
+            Ok(())
+        })
     }
 
     async fn delete_workspace(&self, atespace: &str, name: &str) -> Result<()> {
@@ -221,8 +227,13 @@ impl ResourceStore for MemoryStore {
     }
 
     async fn delete_model(&self, atespace: &str, name: &str) -> Result<()> {
-        self.with(|s| s.models.delete(atespace, name));
-        Ok(())
+        self.with(|s| {
+            if s.models.delete(atespace, name) {
+                Ok(())
+            } else {
+                Err(StoreError::NotFound)
+            }
+        })
     }
 }
 

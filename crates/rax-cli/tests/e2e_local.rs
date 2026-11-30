@@ -144,12 +144,32 @@ impl Lifecycle for LocalRunners {
             }
             None => {
                 let (stop, stopped) = oneshot::channel();
+                let ws_dir = actor_dir.join("workspace");
                 let cfg = rax_task_runner::runner::Config {
                     port,
                     metadata_port,
-                    task: Some(task),
-                    workspace,
                     ax_dir: Some(ax_dir),
+                    await_push: true,
+                    prepare_task: Some(Box::new(move |mut task, _ws| {
+                        let spec = task.spec.get_or_insert_default();
+                        let name = spec
+                            .workspace
+                            .as_ref()
+                            .map(|w| w.name.clone())
+                            .unwrap_or_default();
+                        let path = spec
+                            .workspace
+                            .as_ref()
+                            .map(|w| w.path.clone())
+                            .unwrap_or_default();
+                        if path.is_empty() || path == rax_api::DEFAULT_WORKSPACE_PATH {
+                            spec.workspace = Some(WorkspaceRef {
+                                name,
+                                path: ws_dir.display().to_string(),
+                            });
+                        }
+                        Ok(task)
+                    })),
                     ..Default::default()
                 };
                 self.rt.spawn(rax_task_runner::runner::run(cfg, async {
@@ -260,6 +280,7 @@ async fn stack() -> Stack {
     let substrate = FakeSubstrate::new();
     substrate.state().lifecycle = Some(runners.clone());
     let substrate_addr = substrate.serve().await;
+    let router_addr = serve_router(runners.clone()).await;
     let mut external = None;
     let server = match std::env::var_os("RAX_E2E_SERVER") {
         Some(bin) => {
@@ -272,6 +293,7 @@ async fn stack() -> Stack {
                 ))
                 .arg(format!("--substrate-endpoint={substrate_addr}"))
                 .arg("--substrate-plaintext")
+                .arg(format!("--router-url=http://{router_addr}"))
                 .spawn()
                 .expect("starting the external server");
             external = Some(ServerProcess(child));
@@ -296,9 +318,7 @@ async fn stack() -> Stack {
             let reconciler = TaskReconciler::new(
                 client.clone(),
                 ControllerOptions {
-                    default_template: "default-template".into(),
-                    default_template_atespace: "ax-system".into(),
-                    default_task_image: rax_api::DEFAULT_TASK_IMAGE.into(),
+                    router_url: format!("http://{router_addr}"),
                     ..Default::default()
                 },
             );
@@ -308,6 +328,7 @@ async fn stack() -> Stack {
                     locker: Some(Arc::new(MemoryLocker::new())),
                     reconciler: Some(Arc::new(reconciler)),
                     actors: Some(Arc::new(SubstrateActors::new(client))),
+                    workspaces: None,
                 },
             );
             let lis = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -318,7 +339,7 @@ async fn stack() -> Stack {
     };
     Stack {
         server,
-        router: serve_router(runners.clone()).await,
+        router: router_addr,
         _external: external,
         substrate,
         runners,
@@ -462,7 +483,7 @@ async fn workspace_gateway_and_model_crud() {
     let repo = sample_repo(s.root.path());
     let ws = |env: &str| {
         format!(
-            "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-crud\n  atespace: default\nspec:\n  setup:\n    git:\n    - name: origin\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: config/settings.json\n      content: '{{\"env\":\"{env}\"}}'\n    skills:\n      path: /workspace/.agents/skills\n  mcp:\n    servers:\n    - name: local-mcp\n      endpoint: http://localhost:9000\n"
+            "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-crud\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    git:\n    - name: origin\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: config/settings.json\n      content: '{{\"env\":\"{env}\"}}'\n    skills:\n      path: /workspace/.agents/skills\n  mcp:\n    servers:\n    - name: local-mcp\n      endpoint: http://localhost:9000\n"
         )
     };
     let r = "workspace.ax.io/ws-crud";
@@ -593,7 +614,7 @@ async fn workspace_gateway_and_model_crud() {
 
 fn task_manifest(atespace: &str, name: &str, debug: bool) -> String {
     format!(
-        "apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: {name}\n  atespace: {atespace}\nspec:\n  debug: {debug}\n"
+        "apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: {name}\n  atespace: {atespace}\nspec:\n  profile:\n    image: img\n  debug: {debug}\n"
     )
 }
 
@@ -650,10 +671,7 @@ async fn task_lifecycle_and_substrate_sync() {
             ActorState::Suspended as i32
         );
         let tmpl_name = a.actor_template.as_ref().unwrap().name.clone();
-        assert!(
-            tmpl_name.starts_with(&format!("{name}-tmpl-")),
-            "{tmpl_name}"
-        );
+        assert!(tmpl_name.starts_with("ax-"), "{tmpl_name}");
         let tmpl = &st.templates[&format!("default/{tmpl_name}")];
         assert_eq!(tmpl.containers.len(), 1);
         let probe = tmpl.containers[0]
@@ -669,7 +687,7 @@ async fn task_lifecycle_and_substrate_sync() {
         let snap = tmpl.snapshot_config.as_ref().unwrap();
         assert_eq!(
             snap.preferred_fidelity,
-            rax_substrate::ateapi::SnapshotFidelity::Volumes as i32
+            rax_substrate::ateapi::SnapshotFidelity::Rootfs as i32
         );
         assert!(snap.storage_location.is_empty());
         tmpl_name
@@ -682,7 +700,7 @@ async fn task_lifecycle_and_substrate_sync() {
         &["resumed"],
     );
     let t = s.task("default", name).await;
-    assert_eq!(state(&t), "Working");
+    assert_eq!(state(&t), "Running");
     assert_eq!(
         condition(&t, "WorkspaceReady"),
         ("True".into(), "SetupComplete".into())
@@ -693,7 +711,7 @@ async fn task_lifecycle_and_substrate_sync() {
     );
     assert!(!s.worker("default", name).is_empty());
 
-    // Deleting removes the task, the actor and its template.
+    // Deleting removes the task and the actor; shared profile templates stay.
     assert_contains(
         "delete",
         &s.must("default", &["delete", "task", name]).await,
@@ -703,7 +721,7 @@ async fn task_lifecycle_and_substrate_sync() {
     assert!(!ok && out.contains("NotFound"), "{out}");
     let st = s.substrate.state();
     assert!(!st.actors.contains_key(&format!("default/{name}")));
-    assert!(!st.templates.contains_key(&format!("default/{tmpl_name}")));
+    assert!(st.templates.contains_key(&format!("default/{tmpl_name}")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -711,7 +729,7 @@ async fn metadata_server_and_guest_exec() {
     let s = stack().await;
     let ws_path = s.root.path().join("meta-ws");
     let manifest = format!(
-        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-meta\n  atespace: default\nspec:\n  setup:\n    files:\n    - path: hello.txt\n      content: \"hello from workspace\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-meta\n  atespace: default\nspec:\n  debug: true\n  workspace:\n    name: ws-meta\n    path: {ws}\n  env:\n  - name: CUSTOM_E2E_VAR\n    value: \"custom-val-123\"\n  commands:\n  - sh\n  - -c\n  - \"echo cmd-ran-ok > {ws}/cmd-ran.txt\"\n",
+        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-meta\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    files:\n    - path: hello.txt\n      content: \"hello from workspace\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-meta\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-meta\n    path: {ws}\n  env:\n  - name: CUSTOM_E2E_VAR\n    value: \"custom-val-123\"\n  commands:\n  - sh\n  - -c\n  - \"echo cmd-ran-ok > {ws}/cmd-ran.txt\"\n",
         ws = ws_path.display()
     );
     s.apply("default", &manifest).await;
@@ -817,7 +835,7 @@ async fn workspace_setup_files_and_git() {
     let repo = sample_repo(s.root.path());
     let primary = s.root.path().join("workspace/primary");
     let manifest = format!(
-        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-git\n  atespace: default\nspec:\n  setup:\n    git:\n    - name: sample\n      dir: \".\"\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: overlay/config.yaml\n      content: \"mode: git-plus-overlay\"\n    skills:\n      path: {p}/.agents/skills\n    commands:\n    - \"echo setup-cmd-ok > setup-cmd.txt\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-ws\n  atespace: default\nspec:\n  debug: true\n  workspace:\n    name: ws-git\n    path: {p}\n",
+        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-git\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    git:\n    - name: sample\n      dir: \".\"\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: overlay/config.yaml\n      content: \"mode: git-plus-overlay\"\n    skills:\n      path: {p}/.agents/skills\n    commands:\n    - \"echo setup-cmd-ok > setup-cmd.txt\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-ws\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-git\n    path: {p}\n",
         p = primary.display()
     );
     s.apply("default", &manifest).await;
@@ -851,7 +869,7 @@ async fn task_suspend_and_resume_persistence() {
     let s = stack().await;
     let ws = s.root.path().join("persist-ws");
     let manifest = format!(
-        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-persist\n  atespace: default\nspec:\n  setup:\n    files:\n    - path: seed.txt\n      content: \"initial-seed\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-persist\n  atespace: default\nspec:\n  debug: true\n  workspace:\n    name: ws-persist\n    path: {}\n",
+        "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-persist\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    files:\n    - path: seed.txt\n      content: \"initial-seed\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-persist\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-persist\n    path: {}\n",
         ws.display()
     );
     s.apply("default", &manifest).await;
@@ -927,7 +945,7 @@ async fn describe_and_atespace_isolation() {
         &[
             "task-describe",
             ns,
-            "Working",
+            "Running",
             "WorkspaceReady",
             "TaskRunning",
         ],
@@ -949,7 +967,7 @@ async fn gateway_egress_policy() {
     s.apply(
         "default",
         &format!(
-            "{}---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-egress\n  atespace: default\nspec:\n  debug: true\n  gateway:\n    name: gw-egress\n",
+            "{}---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-egress\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  gateway:\n    name: gw-egress\n",
             gateway("echo.example.com")
         ),
     )
@@ -990,6 +1008,6 @@ async fn gateway_egress_policy() {
         s.must("default", &["suspend", "task", "task-egress"]).await;
         s.must("default", &["resume", "task", "task-egress"]).await;
         assert_eq!(hosts("task-egress"), want, "after the gateway was {change}");
-        assert_eq!(state(&s.task("default", "task-egress").await), "Working");
+        assert_eq!(state(&s.task("default", "task-egress").await), "Running");
     }
 }

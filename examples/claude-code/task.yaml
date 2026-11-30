@@ -46,6 +46,10 @@ metadata:
   name: itsdangerous
   atespace: default
 spec:
+  # The workspace's setup runs in a sandbox from this profile; use the same
+  # pushed digest as the Task below.
+  profile:
+    image: "<your-registry>/<image>@sha256:REPLACE_WITH_PUSHED_DIGEST"
   setup:
     git:
       - name: origin

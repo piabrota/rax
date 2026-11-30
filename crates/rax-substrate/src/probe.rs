@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use http_body_util::Empty;
+use http_body_util::Full;
 use hyper::body::Bytes;
 
 use crate::tls::{self, TlsOptions};
@@ -55,17 +55,19 @@ impl HttpProbe {
         }
     }
 
-    async fn get(
+    /// Sends one request and returns the status and a bounded reply body.
+    pub async fn request(
         &self,
+        method: http::Method,
         url: &str,
         headers: &[(&str, &str)],
-    ) -> Result<http::StatusCode, Box<dyn std::error::Error + Send + Sync>> {
+        body: &[u8],
+    ) -> Result<(http::StatusCode, String), Box<dyn std::error::Error + Send + Sync>> {
         let uri: http::Uri = url.parse()?;
         let host = uri.host().ok_or("no host in URL")?;
         let https = uri.scheme_str() == Some("https");
         let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
         let io = if https {
-            // Read the files on every probe, so rotated certificates are used.
             let config = tls::client_config(&TlsOptions {
                 ca_file: existing(&self.ca_file),
                 identity_file: existing(&self.identity_file),
@@ -87,14 +89,32 @@ impl HttpProbe {
             .unwrap_or(host)
             .to_owned();
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
-        let mut req = http::Request::get(path).header(http::header::HOST, authority);
+        let mut req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(http::header::HOST, authority);
+        if !body.is_empty() {
+            req = req.header(http::header::CONTENT_TYPE, "application/yaml");
+        }
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
         let resp = sender
-            .send_request(req.body(Empty::<Bytes>::new())?)
+            .send_request(req.body(Full::new(Bytes::copy_from_slice(body)))?)
             .await?;
-        Ok(resp.status())
+        let status = resp.status();
+        let data = http_body_util::BodyExt::collect(resp.into_body())
+            .await?
+            .to_bytes();
+        Ok((status, String::from_utf8_lossy(&data).trim().to_owned()))
+    }
+
+    async fn get(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<http::StatusCode, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.request(http::Method::GET, url, headers, &[]).await?.0)
     }
 }
 

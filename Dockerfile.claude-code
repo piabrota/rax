@@ -3,7 +3,7 @@
 #
 # Extends the rax-task-runner image and replaces its runner with
 # rax-claude-code-runner (crates/rax-claude-code-runner), installed at the
-# same /usr/local/bin/ax-task-runner path. A Task that leaves spec.command
+# same /usr/local/bin/ax-runner path. A Task that leaves spec.command
 # empty is configured through spec.config, which holds the prompt and
 # claude's flags: the runner turns it into a headless `claude --print`
 # session. A Task that sets spec.command runs it as usual.
@@ -51,6 +51,7 @@ ENV IS_SANDBOX=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     DISABLE_AUTOUPDATER=1
 
-COPY --from=build /rax-claude-code-runner /usr/local/bin/ax-task-runner
-RUN ln -sf ax-task-runner /usr/local/bin/rax-claude-code-runner
-ENTRYPOINT ["/usr/local/bin/ax-task-runner"]
+COPY --from=build /rax-claude-code-runner /usr/local/bin/ax-runner
+RUN ln -sf ax-runner /usr/local/bin/rax-claude-code-runner \
+    && ln -sf ax-runner /usr/local/bin/ax-task-runner
+ENTRYPOINT ["/usr/local/bin/ax-runner"]

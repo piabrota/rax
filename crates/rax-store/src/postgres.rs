@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use rand::RngCore;
 use rax_api::Manifest;
-use rax_api::v1alpha1::{Gateway, Model, ObjectMeta, Task, TaskStatus, Workspace};
+use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_postgres::types::ToSql;
@@ -31,6 +31,22 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// replicas start at once; concurrent `CREATE ... IF NOT EXISTS` statements
 /// can otherwise fail.
 const SCHEMA_LOCK_ID: i64 = 0x6178_7363_6865_6d61; // "axschema"
+
+/// Whether a lock excludes other holders or shares the key with readers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+impl LockMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            LockMode::Shared => "S",
+            LockMode::Exclusive => "X",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PostgresOptions {
@@ -166,9 +182,22 @@ impl PostgresStore {
         tx.commit().await.map_err(&err)
     }
 
-    async fn save<T: Manifest>(&self, table: &str, key: (String, String), m: &T) -> Result<()> {
+    /// Upserts a resource. `keep_saved_at` leaves the record's place in lists
+    /// alone, as a task that is saved again is immutable.
+    async fn save<T: Manifest>(
+        &self,
+        table: &str,
+        key: (String, String),
+        m: &T,
+        keep_saved_at: bool,
+    ) -> Result<()> {
         let data = rax_api::to_json(m)
             .map_err(|e| StoreError::Backend(format!("encoding {table}: {e}")))?;
+        let on_conflict = if keep_saved_at {
+            "SET data = EXCLUDED.data"
+        } else {
+            "SET data = EXCLUDED.data, saved_at = EXCLUDED.saved_at"
+        };
         let client = self.pool.get().await.map_err(pool_error)?;
         client
             .execute(
@@ -176,7 +205,7 @@ impl PostgresStore {
                     "INSERT INTO {table} (atespace, name, data, saved_at)
                      VALUES ($1, $2, $3, clock_timestamp())
                      ON CONFLICT (atespace, name) DO UPDATE
-                     SET data = EXCLUDED.data, saved_at = EXCLUDED.saved_at"
+                     {on_conflict}"
                 ),
                 &[&key.0, &key.1, &data],
             )
@@ -260,22 +289,47 @@ impl PostgresStore {
         (self.opts.lock_ttl.as_millis() as i64).max(1)
     }
 
-    /// Takes the lease for `key`, succeeding if no lease exists or the
-    /// existing one has expired.
-    async fn try_lock(&self, key: &str, token: &str) -> Result<bool> {
-        let client = self.pool.get().await.map_err(pool_error)?;
-        let n = client
-            .execute(
-                "INSERT INTO locks (key, token, expires_at)
-                 VALUES ($1, $2, clock_timestamp() + $3::bigint * interval '1 millisecond')
-                 ON CONFLICT (key) DO UPDATE
-                 SET token = EXCLUDED.token, expires_at = EXCLUDED.expires_at
-                 WHERE locks.expires_at <= clock_timestamp()",
-                &[&key, &token, &self.ttl_millis()],
-            )
+    /// Atomically purges expired leases for `key` and inserts a new lease row
+    /// if no conflicting lease is currently held.
+    async fn try_acquire(&self, key: &str, token: &str, mode: LockMode) -> Result<bool> {
+        let mut client = self.pool.get().await.map_err(pool_error)?;
+        let context = format!("acquiring lock {key}");
+        let err = backend(&context);
+        let tx = client.transaction().await.map_err(&err)?;
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('rax:lock'), hashtext($1))",
+            &[&key],
+        )
+        .await
+        .map_err(&err)?;
+        tx.execute(
+            "DELETE FROM locks WHERE key = $1 AND expires_at <= clock_timestamp()",
+            &[&key],
+        )
+        .await
+        .map_err(&err)?;
+        let conflict_sql = match mode {
+            LockMode::Exclusive => "SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1)",
+            LockMode::Shared => "SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1 AND mode = 'X')",
+        };
+        let blocked: bool = tx
+            .query_one(conflict_sql, &[&key])
             .await
-            .map_err(backend(&format!("acquiring lock {key}")))?;
-        Ok(n == 1)
+            .map_err(&err)?
+            .get(0);
+        if blocked {
+            tx.commit().await.map_err(&err)?;
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO locks (key, token, mode, expires_at)
+             VALUES ($1, $2, $3, clock_timestamp() + $4::bigint * interval '1 millisecond')",
+            &[&key, &token, &mode.as_str(), &self.ttl_millis()],
+        )
+        .await
+        .map_err(&err)?;
+        tx.commit().await.map_err(&err)?;
+        Ok(true)
     }
 
     /// Extends the lease every third of the TTL until `stop` fires or the
@@ -387,7 +441,8 @@ fn decode<T: Manifest>(table: &str, data: Value) -> Result<T> {
 impl TaskStore for PostgresStore {
     async fn save_task(&self, task: &mut Task) -> Result<()> {
         prepare_task(task)?;
-        self.save("tasks", meta_key(&task.metadata), task).await
+        self.save("tasks", meta_key(&task.metadata), task, true)
+            .await
     }
 
     async fn get_task(&self, atespace: &str, name: &str) -> Result<Task> {
@@ -411,24 +466,6 @@ impl TaskStore for PostgresStore {
         .await
     }
 
-    async fn set_task_delete_time(
-        &self,
-        atespace: &str,
-        name: &str,
-        delete_time: Option<pbjson_types::Timestamp>,
-    ) -> Result<()> {
-        self.modify_task(atespace, name, "updating task delete time", |t| {
-            t.metadata
-                .get_or_insert_with(|| ObjectMeta {
-                    atespace: default_atespace(atespace).into(),
-                    name: name.into(),
-                    ..Default::default()
-                })
-                .delete_time = delete_time
-        })
-        .await
-    }
-
     async fn delete_task(&self, atespace: &str, name: &str) -> Result<()> {
         self.delete("tasks", atespace, name).await
     }
@@ -438,7 +475,8 @@ impl TaskStore for PostgresStore {
 impl ResourceStore for PostgresStore {
     async fn save_workspace(&self, ws: &mut Workspace) -> Result<()> {
         prepare_workspace(ws)?;
-        self.save("workspaces", meta_key(&ws.metadata), ws).await
+        self.save("workspaces", meta_key(&ws.metadata), ws, false)
+            .await
     }
 
     async fn get_workspace(&self, atespace: &str, name: &str) -> Result<Workspace> {
@@ -455,13 +493,45 @@ impl ResourceStore for PostgresStore {
             .await
     }
 
+    async fn update_workspace_status(
+        &self,
+        atespace: &str,
+        name: &str,
+        status: WorkspaceStatus,
+    ) -> Result<()> {
+        let atespace = default_atespace(atespace);
+        let mut client = self.pool.get().await.map_err(pool_error)?;
+        let err = backend("updating workspace status");
+        let tx = client.transaction().await.map_err(&err)?;
+        let row = tx
+            .query_opt(
+                "SELECT data FROM workspaces WHERE atespace = $1 AND name = $2 FOR UPDATE",
+                &[&atespace, &name],
+            )
+            .await
+            .map_err(&err)?
+            .ok_or(StoreError::NotFound)?;
+        let mut ws: Workspace = decode("workspaces", row.get(0))?;
+        ws.status = Some(status);
+        let data = rax_api::to_json(&ws)
+            .map_err(|e| StoreError::Backend(format!("encoding workspace: {e}")))?;
+        tx.execute(
+            "UPDATE workspaces SET data = $3 WHERE atespace = $1 AND name = $2",
+            &[&atespace, &name, &data],
+        )
+        .await
+        .map_err(&err)?;
+        tx.commit().await.map_err(&err)
+    }
+
     async fn delete_workspace(&self, atespace: &str, name: &str) -> Result<()> {
         self.delete("workspaces", atespace, name).await
     }
 
     async fn save_gateway(&self, gw: &mut Gateway) -> Result<()> {
         prepare_gateway(gw)?;
-        self.save("gateways", meta_key(&gw.metadata), gw).await
+        self.save("gateways", meta_key(&gw.metadata), gw, false)
+            .await
     }
 
     async fn get_gateway(&self, atespace: &str, name: &str) -> Result<Gateway> {
@@ -478,7 +548,8 @@ impl ResourceStore for PostgresStore {
 
     async fn save_model(&self, model: &mut Model) -> Result<()> {
         prepare_model(model)?;
-        self.save("models", meta_key(&model.metadata), model).await
+        self.save("models", meta_key(&model.metadata), model, false)
+            .await
     }
 
     async fn get_model(&self, atespace: &str, name: &str) -> Result<Model> {
@@ -490,7 +561,18 @@ impl ResourceStore for PostgresStore {
     }
 
     async fn delete_model(&self, atespace: &str, name: &str) -> Result<()> {
-        self.delete("models", atespace, name).await
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let n = client
+            .execute(
+                "DELETE FROM models WHERE atespace = $1 AND name = $2",
+                &[&default_atespace(atespace), &name],
+            )
+            .await
+            .map_err(backend("deleting models"))?;
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
     }
 }
 
@@ -515,6 +597,23 @@ impl ResourceStore for PostgresStore {
 #[async_trait]
 impl Locker for PostgresStore {
     async fn lock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard> {
+        self.acquire(kind, atespace, name, LockMode::Exclusive)
+            .await
+    }
+
+    async fn rlock(&self, kind: &str, atespace: &str, name: &str) -> Result<LockGuard> {
+        self.acquire(kind, atespace, name, LockMode::Shared).await
+    }
+}
+
+impl PostgresStore {
+    async fn acquire(
+        &self,
+        kind: &str,
+        atespace: &str,
+        name: &str,
+        mode: LockMode,
+    ) -> Result<LockGuard> {
         let key = lock_key(kind, atespace, name);
         let mut token = [0u8; 16];
         rand::rng().fill_bytes(&mut token);
@@ -524,7 +623,7 @@ impl Locker for PostgresStore {
         loop {
             // The first tick completes immediately: the lock is usually free.
             ticker.tick().await;
-            if self.try_lock(&key, &token).await? {
+            if self.try_acquire(&key, &token, mode).await? {
                 break;
             }
         }

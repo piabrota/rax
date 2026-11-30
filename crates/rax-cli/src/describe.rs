@@ -4,9 +4,7 @@
 use std::fmt::Write as _;
 
 use rax_api::format_task_state;
-use rax_api::v1alpha1::{
-    McpConfig, Profile, Task, TaskResult, TaskStatusReason, Workspace, WorkspaceSetup,
-};
+use rax_api::v1alpha1::{McpConfig, Profile, Task, Workspace, WorkspaceSetup};
 
 use crate::commands::{age_of, struct_json};
 use crate::format::{go_strings, sorted, table};
@@ -39,13 +37,15 @@ pub fn task_row(t: &Task) -> Vec<String> {
     ]
 }
 
-/// A `get workspaces` row: NAME, ATESPACE, GIT-REPOS, MCP-SERVERS.
+/// A `get workspaces` row: NAME, ATESPACE, PHASE, GIT-REPOS, MCP-SERVERS.
 pub fn workspace_row(ws: &Workspace) -> Vec<String> {
     let (name, atespace) = name_and_atespace(&ws.metadata, |m| (&m.name, &m.atespace));
     let spec = ws.spec.clone().unwrap_or_default();
+    let phase = ws.status.as_ref().map_or("", |s| s.phase.as_str());
     vec![
         name,
         atespace,
+        phase.to_owned(),
         spec.setup.map_or(0, |s| s.git.len()).to_string(),
         spec.mcp.map_or(0, |m| m.servers.len()).to_string(),
     ]
@@ -84,23 +84,19 @@ pub fn describe_task(task: &Task) -> String {
         let _ = writeln!(out, "UID:          {}", meta.uid);
     }
     let _ = writeln!(out, "State:        {}", format_task_state(task));
-    if let Some(d) = &st.status_detail
-        && (d.reason() != TaskStatusReason::Unspecified || !d.detail.is_empty())
-    {
-        let _ = writeln!(
-            out,
-            "Detail:       {} ({})",
-            d.reason().as_str_name(),
-            d.detail
-        );
-    }
     let _ = writeln!(out, "Actor:        {}", st.actor);
     let _ = writeln!(out, "Actor UID:    {}", or_none(&st.actor_uid));
-    if !st.ate_actor_template.is_empty() {
-        let _ = writeln!(out, "Template:     {}", st.ate_actor_template);
-    }
-    if st.attempt > 0 {
-        let _ = writeln!(out, "Attempt:      {}", st.attempt);
+    if let Some(t) = &st.ate_template {
+        let _ = writeln!(
+            out,
+            "Template:     {}{}",
+            t.name,
+            if t.atespace.is_empty() {
+                String::new()
+            } else {
+                format!("  atespace={}", t.atespace)
+            }
+        );
     }
 
     if let Some(spec) = &task.spec {
@@ -122,8 +118,8 @@ pub fn describe_task(task: &Task) -> String {
         if !spec.commands.is_empty() {
             let _ = writeln!(out, "Commands:     {}", go_strings(&spec.commands));
         }
-        if let Some(goal) = spec.goal.as_ref().filter(|g| !g.spec.is_empty()) {
-            let _ = writeln!(out, "Goal:         {}", goal.spec);
+        if let Some(goal) = spec.goal.as_ref().filter(|g| !g.text.is_empty()) {
+            let _ = writeln!(out, "Goal:         {}", goal.text);
         }
         let config = struct_json(&spec.config);
         if !config.is_empty()
@@ -136,21 +132,6 @@ pub fn describe_task(task: &Task) -> String {
         }
     }
 
-    if let Some(o) = &st.outcome {
-        let result = TaskResult::try_from(o.result).unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "Outcome:      {} (exitCode={})",
-            result.as_str_name(),
-            o.exit_code
-        );
-        if !o.output.is_empty() {
-            out.push_str("Output:\n");
-            for line in o.output.trim_end_matches('\n').split('\n') {
-                let _ = writeln!(out, "  {line}");
-            }
-        }
-    }
     conditions(&mut out, &st.conditions);
     out
 }
@@ -186,8 +167,17 @@ fn describe_profile(out: &mut String, p: Option<&Profile>) {
     {
         let _ = writeln!(out, "Resources:    cpu={} memory={}", l.cpu, l.memory);
     }
-    if !p.ate_actor_template.is_empty() {
-        let _ = writeln!(out, "ATE Template: {}", p.ate_actor_template);
+    if let Some(t) = &p.ate_template {
+        let _ = writeln!(
+            out,
+            "ATE Template: {}{}",
+            t.name,
+            if t.atespace.is_empty() {
+                String::new()
+            } else {
+                format!("  atespace={}", t.atespace)
+            }
+        );
     }
 }
 

@@ -1,29 +1,45 @@
 //! The metadata and guest server inside a task's container.
 //!
 //! It runs two listeners. The probe listener, on all interfaces, serves
-//! `/healthz` and `/readyz`, and with `spec.debug` the guest gRPC services on
-//! the same port. The metadata listener serves the task and its workspace
-//! as YAML on loopback only, so only the container itself can read them.
+//! `/healthz` and `/readyz`, the push endpoints when the runner awaits work,
+//! and with `spec.debug` the guest gRPC services on the same port. The
+//! metadata listener serves the task, its workspace and its goal on loopback
+//! only, so only the container itself can read them.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use rax_api::v1alpha1::{Task, Workspace};
-use rax_api::{Manifest, to_yaml};
+use axum::routing::{get, post};
+use rax_api::v1alpha1::{ObjectMeta, Task, Workspace};
+use rax_api::{Manifest, RUNNER_SETUP_PATH, RUNNER_TASK_PATH, from_json_lenient, to_yaml};
+use serde_json::Value;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// Caps the size of a push body.
+const MAX_PUSH_BYTES: usize = 4 << 20;
+
+/// Work the server pushed to the runner.
+#[derive(Debug, Clone)]
+pub struct Push {
+    /// The task to run, or `None` when the push only asks for a Workspace's
+    /// setup to run.
+    pub task: Option<Task>,
+    /// The Workspace to set up, or the task's bound Workspace.
+    pub workspace: Option<Workspace>,
+}
 
 /// Optional settings for the server.
 #[derive(Debug, Clone, Default)]
@@ -37,14 +53,34 @@ pub struct ServerOptions {
     pub metadata_port: u16,
     /// Added to the environment of guest processes, along with
     /// `AX_METADATA_URL`.
-    pub guest_env: std::collections::HashMap<String, String>,
+    pub guest_env: HashMap<String, String>,
+    /// Serves the push endpoints and delivers what they accept on
+    /// [`Server::pushes`]. The first setup push and the first task push are
+    /// accepted; repeating either is acknowledged again, and different work
+    /// is refused.
+    pub accept_pushes: bool,
 }
 
-#[derive(Debug, Default)]
 struct Shared {
     task: RwLock<Option<Task>>,
     workspace: RwLock<Option<Workspace>>,
+    goal: RwLock<String>,
     workspace_ready: AtomicBool,
+    workspace_check_ready: AtomicBool,
+    setup_failure: RwLock<Option<String>>,
+    pushed_setup: RwLock<Option<ObjectMeta>>,
+    pushed_task: RwLock<Option<ObjectMeta>>,
+    pushes: mpsc::Sender<Push>,
+    guest: Mutex<Option<(Router, Option<rax_guest::process::Tracker>)>>,
+    guest_cfg: Mutex<rax_guest::Config>,
+    metadata_addr: RwLock<Option<SocketAddr>>,
+    assigned: AtomicBool,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
 }
 
 /// A running metadata and guest server.
@@ -55,8 +91,7 @@ pub struct Server {
     metadata_addr: SocketAddr,
     shutdown: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
-    // Keeps pruning guest processes while the server runs.
-    _tracker: Option<rax_guest::process::Tracker>,
+    pushes: Mutex<Option<mpsc::Receiver<Push>>>,
 }
 
 impl Server {
@@ -68,16 +103,6 @@ impl Server {
         workspace: Option<Workspace>,
         opts: ServerOptions,
     ) -> std::io::Result<Self> {
-        let debug = task
-            .as_ref()
-            .and_then(|t| t.spec.as_ref())
-            .is_some_and(|s| s.debug);
-        let shared = Arc::new(Shared {
-            task: RwLock::new(task),
-            workspace: RwLock::new(workspace),
-            workspace_ready: AtomicBool::new(false),
-        });
-
         let probe_lis = bind_all(port).await.map_err(|e| {
             std::io::Error::new(
                 e.kind(),
@@ -97,44 +122,82 @@ impl Server {
             })?;
         let probe_addr = probe_lis.local_addr()?;
         let metadata_addr = metadata_lis.local_addr()?;
+        let (pushes, push_rx) = mpsc::channel(2);
+
+        let mut guest_cfg = rax_guest::Config {
+            log_dir: opts.log_dir.clone(),
+            workspace: opts.workspace_path.as_ref().map(PathBuf::from),
+            ..Default::default()
+        };
+        guest_cfg.env = guest_env(&opts.guest_env, metadata_addr);
+
+        let shared = Arc::new(Shared {
+            goal: RwLock::new(
+                task.as_ref()
+                    .and_then(|t| t.spec.as_ref())
+                    .and_then(|s| s.goal.as_ref())
+                    .map(|g| g.text.clone())
+                    .unwrap_or_default(),
+            ),
+            task: RwLock::new(task.clone()),
+            workspace: RwLock::new(workspace),
+            workspace_ready: AtomicBool::new(false),
+            // A runner that awaits a push reports ready for Substrate's
+            // WakeupProbe while /readyz?check=workspace reports the work.
+            workspace_check_ready: AtomicBool::new(!opts.accept_pushes),
+            setup_failure: RwLock::new(None),
+            pushed_setup: RwLock::new(None),
+            pushed_task: RwLock::new(None),
+            pushes,
+            guest: Mutex::new(None),
+            guest_cfg: Mutex::new(guest_cfg),
+            metadata_addr: RwLock::new(Some(metadata_addr)),
+            assigned: AtomicBool::new(task.is_some()),
+        });
+        if opts.accept_pushes {
+            shared.workspace_ready.store(true, Ordering::SeqCst);
+        }
         // Guest services run processes and touch files in the container, so
         // they are served only when the task opts in with spec.debug.
-        let mut grpc = None;
-        let mut tracker = None;
-        if debug {
-            let cfg = rax_guest::Config {
-                log_dir: opts.log_dir.clone(),
-                workspace: opts.workspace_path.as_ref().map(PathBuf::from),
-                env: guest_env(&opts.guest_env, metadata_addr),
-                ..Default::default()
-            };
-            match rax_guest::routes(&cfg) {
-                Ok((routes, t)) => {
-                    grpc = Some(routes.prepare().into_axum_router());
-                    tracker = t;
-                    tracing::info!("guest services enabled (spec.debug is true)");
-                }
-                Err(e) => tracing::error!(error = %e, "failed to initialize guest gRPC server"),
-            }
+        if task
+            .as_ref()
+            .and_then(|t| t.spec.as_ref())
+            .is_some_and(|s| s.debug)
+        {
+            ensure_guest(&shared);
         } else {
             tracing::info!(
                 "guest services disabled; set spec.debug: true on the Task to enable ax ssh"
             );
         }
 
-        let probe = Router::new()
+        let mut probe = Router::new()
             .route("/healthz", get(|| async { "ok\n" }))
-            .route("/readyz", get(readyz))
-            .with_state(shared.clone())
+            .route("/readyz", get(readyz));
+        if opts.accept_pushes {
+            probe = probe
+                .route(RUNNER_SETUP_PATH, post(setup_push))
+                .route(RUNNER_TASK_PATH, post(task_push));
+        }
+        let fallback_shared = shared.clone();
+        let probe = probe
             .fallback(move |req: Request| async move {
+                let grpc = fallback_shared
+                    .guest
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|(r, _)| r.clone());
                 match grpc {
                     Some(grpc) if is_grpc(&req) => grpc.oneshot(req).await.into_response(),
                     _ => not_found(),
                 }
-            });
+            })
+            .with_state(shared.clone());
         let metadata = Router::new()
             .route("/metadata/v1alpha1/ax/task", get(task_yaml))
             .route("/metadata/v1alpha1/ax/workspace", get(workspace_yaml))
+            .route("/metadata/v1alpha1/ax/goal", get(goal_text))
             .fallback(|| async { not_found() })
             .with_state(shared.clone());
 
@@ -159,14 +222,13 @@ impl Server {
             })
         })
         .collect();
-
         Ok(Self {
             shared,
             probe_addr,
             metadata_addr,
             shutdown,
             tasks,
-            _tracker: tracker,
+            pushes: Mutex::new(Some(push_rx)),
         })
     }
 
@@ -181,10 +243,59 @@ impl Server {
         format!("http://{}", self.metadata_addr)
     }
 
+    /// Takes the receiver of work the push endpoints accept. It can be taken
+    /// once.
+    pub fn pushes(&self) -> Option<mpsc::Receiver<Push>> {
+        self.pushes.lock().unwrap().take()
+    }
+
+    /// Adds environment variables to later guest processes.
+    pub fn set_guest_env(&self, env: &[(String, String)]) {
+        if let Ok(mut cfg) = self.shared.guest_cfg.lock() {
+            cfg.env.extend(env.iter().cloned());
+        }
+    }
+
     /// Replaces the task and workspace the metadata endpoints serve.
     pub fn update_state(&self, task: Option<Task>, workspace: Option<Workspace>) {
+        let goal = task
+            .as_ref()
+            .and_then(|t| t.spec.as_ref())
+            .and_then(|s| s.goal.as_ref())
+            .map(|g| g.text.clone())
+            .unwrap_or_default();
+        self.update_assignment(task, workspace, goal);
+    }
+
+    /// Updates the served task, workspace and goal text together.
+    pub fn update_assignment(
+        &self,
+        task: Option<Task>,
+        workspace: Option<Workspace>,
+        goal: String,
+    ) {
+        let debug = task
+            .as_ref()
+            .and_then(|t| t.spec.as_ref())
+            .is_some_and(|s| s.debug);
+        let ws_path = task
+            .as_ref()
+            .and_then(|t| t.spec.as_ref())
+            .and_then(|s| s.workspace.as_ref())
+            .map(|w| w.path.clone())
+            .filter(|p| !p.is_empty());
+        if let Some(path) = ws_path
+            && let Ok(mut cfg) = self.shared.guest_cfg.lock()
+        {
+            cfg.workspace = Some(PathBuf::from(path));
+        }
         *self.shared.task.write().unwrap() = task;
         *self.shared.workspace.write().unwrap() = workspace;
+        *self.shared.goal.write().unwrap() = goal;
+        self.shared.assigned.store(true, Ordering::SeqCst);
+        if debug {
+            ensure_guest(&self.shared);
+        }
     }
 
     /// Records whether first-run workspace setup has finished, which
@@ -195,6 +306,18 @@ impl Server {
 
     pub fn is_workspace_ready(&self) -> bool {
         self.shared.workspace_ready.load(Ordering::SeqCst)
+    }
+
+    /// Sets whether `/readyz?check=workspace` reports ready.
+    pub fn set_workspace_check_ready(&self, ready: bool) {
+        self.shared
+            .workspace_check_ready
+            .store(ready, Ordering::SeqCst);
+    }
+
+    /// Makes `/readyz?check=workspace` report a setup failure.
+    pub fn set_setup_failed(&self, err: &str) {
+        *self.shared.setup_failure.write().unwrap() = Some(err.to_owned());
     }
 
     /// Stops both listeners, letting open requests finish for a few seconds.
@@ -209,10 +332,29 @@ impl Server {
     }
 }
 
+/// Enables the guest services once, with the current configuration.
+fn ensure_guest(shared: &Arc<Shared>) {
+    if shared.guest.lock().unwrap().is_some() {
+        return;
+    }
+    let mut cfg = shared.guest_cfg.lock().unwrap().clone();
+    if let Some(addr) = *shared.metadata_addr.read().unwrap() {
+        cfg.env
+            .insert("AX_METADATA_URL".into(), format!("http://{addr}"));
+    }
+    match rax_guest::routes(&cfg) {
+        Ok((routes, tracker)) => {
+            *shared.guest.lock().unwrap() = Some((routes.prepare().into_axum_router(), tracker));
+            tracing::info!("guest services enabled (spec.debug is true)");
+        }
+        Err(e) => tracing::error!(error = %e, "failed to initialize guest gRPC server"),
+    }
+}
+
 fn guest_env(
-    extra: &std::collections::HashMap<String, String>,
+    extra: &HashMap<String, String>,
     metadata_addr: SocketAddr,
-) -> std::collections::HashMap<String, String> {
+) -> HashMap<String, String> {
     let mut env = extra.clone();
     env.insert("AX_METADATA_URL".into(), format!("http://{metadata_addr}"));
     env
@@ -250,12 +392,21 @@ fn not_found() -> Response {
     text_error(StatusCode::NOT_FOUND, "404 page not found")
 }
 
-async fn readyz(State(shared): State<Arc<Shared>>) -> Response {
-    if shared.workspace_ready.load(Ordering::SeqCst) {
-        "ok\n".into_response()
-    } else {
-        text_error(StatusCode::SERVICE_UNAVAILABLE, "workspace initializing")
+async fn readyz(State(shared): State<Arc<Shared>>, req: Request) -> Response {
+    let ready = shared.workspace_ready.load(Ordering::SeqCst);
+    let check_ready = shared.workspace_check_ready.load(Ordering::SeqCst);
+    let failure = shared.setup_failure.read().unwrap().clone();
+    let check_workspace = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|kv| kv == "check=workspace"));
+    if check_workspace && let Some(failure) = failure {
+        return text_error(StatusCode::INTERNAL_SERVER_ERROR, &failure);
     }
+    if !ready || (check_workspace && !check_ready) {
+        return text_error(StatusCode::SERVICE_UNAVAILABLE, "workspace initializing");
+    }
+    "ok\n".into_response()
 }
 
 fn yaml_response<T: Manifest>(resource: Option<&T>, missing: &str) -> Response {
@@ -282,3 +433,134 @@ async fn workspace_yaml(State(shared): State<Arc<Shared>>) -> Response {
         "workspace metadata not available",
     )
 }
+
+/// The task's natural-language goal, or 404 when it has none.
+async fn goal_text(State(shared): State<Arc<Shared>>) -> Response {
+    let goal = shared.goal.read().unwrap().clone();
+    if goal.is_empty() {
+        return text_error(StatusCode::NOT_FOUND, "goal metadata not available");
+    }
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], goal).into_response()
+}
+
+/// Accepts a Workspace to set up. Replies 202 when it accepts the Workspace,
+/// 200 when it already has, and 409 when the runner holds other work.
+async fn setup_push(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    let ws: Workspace = match decode_push(&body, &[0]) {
+        Ok(mut objs) => match objs.remove(0) {
+            PushObject::Workspace(ws) => ws,
+            _ => return text_error(StatusCode::BAD_REQUEST, "decoding push: expected workspace"),
+        },
+        Err(e) => return text_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let same = |a: &ObjectMeta, b: &ObjectMeta| {
+        a.atespace == b.atespace && a.name == b.name && a.uid == b.uid
+    };
+    let meta = ws.metadata.clone().unwrap_or_default();
+    if shared.pushed_task.read().unwrap().is_some() {
+        return text_error(StatusCode::CONFLICT, "runner is running a task");
+    }
+    {
+        let mut pushed = shared.pushed_setup.write().unwrap();
+        match pushed.as_ref() {
+            Some(existing) if same(existing, &meta) => return StatusCode::OK.into_response(),
+            Some(_) => {
+                return text_error(
+                    StatusCode::CONFLICT,
+                    "runner is setting up another workspace",
+                );
+            }
+            None => *pushed = Some(meta),
+        }
+    }
+    let _ = shared
+        .pushes
+        .send(Push {
+            task: None,
+            workspace: Some(ws),
+        })
+        .await;
+    StatusCode::ACCEPTED.into_response()
+}
+
+/// Accepts a Task, optionally followed by its bound Workspace.
+async fn task_push(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
+    let mut objs = match decode_push(&body, &[0, 1]) {
+        Ok(objs) => objs,
+        Err(e) => return text_error(StatusCode::BAD_REQUEST, &e),
+    };
+    let mut task = None;
+    let mut workspace = None;
+    for obj in objs.drain(..) {
+        match obj {
+            PushObject::Task(t) => task = Some(t),
+            PushObject::Workspace(w) => workspace = Some(w),
+        }
+    }
+    let task = match task {
+        Some(task) => task,
+        None => return text_error(StatusCode::BAD_REQUEST, "decoding push: expected task"),
+    };
+    let same = |a: &ObjectMeta, b: &ObjectMeta| {
+        a.atespace == b.atespace && a.name == b.name && a.uid == b.uid
+    };
+    let meta = task.metadata.clone().unwrap_or_default();
+    {
+        let mut pushed = shared.pushed_task.write().unwrap();
+        match pushed.as_ref() {
+            Some(existing) if same(existing, &meta) => return StatusCode::OK.into_response(),
+            Some(_) => return text_error(StatusCode::CONFLICT, "runner is running another task"),
+            None => *pushed = Some(meta),
+        }
+    }
+    let _ = shared
+        .pushes
+        .send(Push {
+            task: Some(task),
+            workspace,
+        })
+        .await;
+    StatusCode::ACCEPTED.into_response()
+}
+
+enum PushObject {
+    Task(Task),
+    Workspace(Workspace),
+}
+
+/// Decodes the YAML documents of a push body in order, treating each index as
+/// a task or workspace.
+fn decode_push(body: &[u8], kinds: &[u8]) -> Result<Vec<PushObject>, String> {
+    if body.len() > MAX_PUSH_BYTES {
+        return Err("push body is too large".into());
+    }
+    let text = std::str::from_utf8(body).map_err(|e| format!("decoding push: {e}"))?;
+    let mut out = Vec::new();
+    for (i, doc) in serde_yaml_ng::Deserializer::from_str(text).enumerate() {
+        if i >= kinds.len() {
+            break;
+        }
+        let value: Value = Value::deserialize(doc).map_err(|e| format!("decoding push: {e}"))?;
+        if value.is_null() {
+            if i == 0 {
+                return Err("decoding push: empty document".into());
+            }
+            break;
+        }
+        let obj = match kinds[i] {
+            0 => PushObject::Task(
+                from_json_lenient(value).map_err(|e| format!("decoding push: {e}"))?,
+            ),
+            _ => PushObject::Workspace(
+                from_json_lenient(value).map_err(|e| format!("decoding push: {e}"))?,
+            ),
+        };
+        out.push(obj);
+    }
+    if out.is_empty() {
+        return Err("decoding push: empty document".into());
+    }
+    Ok(out)
+}
+
+use serde::Deserialize;

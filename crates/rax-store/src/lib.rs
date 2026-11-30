@@ -13,7 +13,7 @@ mod memory;
 mod postgres;
 
 use async_trait::async_trait;
-use rax_api::v1alpha1::{Gateway, Model, ObjectMeta, Task, TaskState, TaskStatus, Workspace};
+use rax_api::v1alpha1::{Gateway, Model, ObjectMeta, Task, TaskStatus, Workspace, WorkspaceStatus};
 
 pub use lock::{LockGuard, Locker, MemoryLocker, lock_key};
 pub use memory::MemoryStore;
@@ -42,8 +42,7 @@ pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 #[async_trait]
 pub trait TaskStore: Send + Sync {
     /// Stores or replaces a task, filling in its atespace, apiVersion and kind
-    /// when they are unset, and state Queued when it has none and is not being
-    /// deleted.
+    /// when they are unset. Replacing one does not change its place in lists.
     async fn save_task(&self, task: &mut Task) -> Result<()>;
     async fn get_task(&self, atespace: &str, name: &str) -> Result<Task>;
     /// Lists tasks in an atespace, or across all of them when `atespace` is
@@ -57,14 +56,6 @@ pub trait TaskStore: Send + Sync {
         atespace: &str,
         name: &str,
         status: TaskStatus,
-    ) -> Result<()>;
-    /// Sets or clears metadata.deleteTime on a task. Like a status update, it
-    /// does not change the task's position in lists.
-    async fn set_task_delete_time(
-        &self,
-        atespace: &str,
-        name: &str,
-        delete_time: Option<pbjson_types::Timestamp>,
     ) -> Result<()>;
     /// Removes a task. Deleting a missing task is not an error.
     async fn delete_task(&self, atespace: &str, name: &str) -> Result<()>;
@@ -84,6 +75,14 @@ pub trait ResourceStore: Send + Sync {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Workspace>>;
+    /// Replaces only the status of a workspace. It does not change the
+    /// workspace's position in lists.
+    async fn update_workspace_status(
+        &self,
+        atespace: &str,
+        name: &str,
+        status: WorkspaceStatus,
+    ) -> Result<()>;
     async fn delete_workspace(&self, atespace: &str, name: &str) -> Result<()>;
 
     async fn save_gateway(&self, gw: &mut Gateway) -> Result<()>;
@@ -97,6 +96,7 @@ pub trait ResourceStore: Send + Sync {
     async fn save_model(&self, model: &mut Model) -> Result<()>;
     async fn get_model(&self, atespace: &str, name: &str) -> Result<Model>;
     async fn list_models(&self, atespace: &str) -> Result<Vec<Model>>;
+    /// Removes a model. Deleting a missing model is an error.
     async fn delete_model(&self, atespace: &str, name: &str) -> Result<()>;
 }
 
@@ -143,14 +143,7 @@ fn default_type(api_version: &mut String, kind: &mut String, want_kind: &str) {
 pub(crate) fn prepare_task(task: &mut Task) -> Result<()> {
     default_meta(&mut task.metadata, "task")?;
     default_type(&mut task.api_version, &mut task.kind, rax_api::KIND_TASK);
-    let deleting = task
-        .metadata
-        .as_ref()
-        .is_some_and(|m| m.delete_time.is_some());
-    let status = task.status.get_or_insert_with(Default::default);
-    if status.state() == TaskState::Unspecified && !deleting {
-        status.set_state(TaskState::Queued);
-    }
+    task.status.get_or_insert_with(Default::default);
     Ok(())
 }
 
@@ -225,7 +218,6 @@ pub(crate) mod testing {
         assert_eq!(got.metadata.as_ref().unwrap().atespace, "default");
         assert_eq!(got.api_version, rax_api::API_VERSION);
         assert_eq!(got.kind, rax_api::KIND_TASK);
-        assert_eq!(got.status.as_ref().unwrap().state(), TaskState::Queued);
         assert_eq!(got, t);
         // An empty atespace on reads means the default one.
         assert_eq!(s.get_task("", "a").await.unwrap(), t);
@@ -239,8 +231,8 @@ pub(crate) mod testing {
             Err(StoreError::Invalid(_))
         ));
 
-        // Lists are newest first, re-saving moves a task to the front, and a
-        // status update does not.
+        // Lists are newest first; re-saving a task does not move it, and a
+        // status update does not either.
         for name in ["b", "c"] {
             s.save_task(&mut task("default", name)).await.unwrap();
         }
@@ -249,7 +241,6 @@ pub(crate) mod testing {
         assert_eq!(names(&list, |t| &t.metadata), ["c", "b", "a"]);
         s.save_task(&mut task("default", "a")).await.unwrap();
         let status = TaskStatus {
-            attempt: 2,
             conditions: vec![Condition {
                 r#type: "WorkspaceReady".into(),
                 status: "True".into(),
@@ -261,15 +252,15 @@ pub(crate) mod testing {
             .await
             .unwrap();
         let list = s.list_tasks("default", 0, 0).await.unwrap();
-        assert_eq!(names(&list, |t| &t.metadata), ["a", "c", "b"]);
-        assert_eq!(list[2].status.as_ref(), Some(&status));
+        assert_eq!(names(&list, |t| &t.metadata), ["c", "b", "a"]);
+        assert_eq!(list[1].status.as_ref(), Some(&status));
         let all = s.list_tasks("*", 0, 0).await.unwrap();
-        assert_eq!(names(&all, |t| &t.metadata), ["a", "d", "c", "b"]);
+        assert_eq!(names(&all, |t| &t.metadata), ["d", "c", "b", "a"]);
         assert_eq!(s.list_tasks("", 0, 0).await.unwrap().len(), 4);
 
         // Pagination.
         let page = s.list_tasks("default", 2, 1).await.unwrap();
-        assert_eq!(names(&page, |t| &t.metadata), ["c", "b"]);
+        assert_eq!(names(&page, |t| &t.metadata), ["b", "a"]);
         assert!(s.list_tasks("default", 2, 10).await.unwrap().is_empty());
 
         assert!(matches!(
@@ -277,35 +268,6 @@ pub(crate) mod testing {
                 .await,
             Err(StoreError::NotFound)
         ));
-
-        // Setting and clearing the delete time keeps the status and the
-        // task's place in lists.
-        let when = pbjson_types::Timestamp {
-            seconds: 1_790_000_000,
-            nanos: 0,
-        };
-        s.set_task_delete_time("default", "b", Some(when))
-            .await
-            .unwrap();
-        let got = s.get_task("default", "b").await.unwrap();
-        assert_eq!(got.metadata.as_ref().unwrap().delete_time, Some(when));
-        assert_eq!(got.status.as_ref(), Some(&status));
-        let list = s.list_tasks("default", 0, 0).await.unwrap();
-        assert_eq!(names(&list, |t| &t.metadata), ["a", "c", "b"]);
-        s.set_task_delete_time("default", "b", None).await.unwrap();
-        let got = s.get_task("default", "b").await.unwrap();
-        assert_eq!(got.metadata.as_ref().unwrap().delete_time, None);
-        assert!(matches!(
-            s.set_task_delete_time("default", "missing", None).await,
-            Err(StoreError::NotFound)
-        ));
-        // A task saved while being deleted gets no Queued state.
-        let mut deleting = task("default", "deleting");
-        deleting.metadata.as_mut().unwrap().delete_time = Some(pbjson_types::Timestamp::default());
-        s.save_task(&mut deleting).await.unwrap();
-        let got = s.get_task("default", "deleting").await.unwrap();
-        assert_eq!(got.status.as_ref().unwrap().state(), TaskState::Unspecified);
-        s.delete_task("default", "deleting").await.unwrap();
 
         s.delete_task("default", "a").await.unwrap();
         s.delete_task("default", "a").await.unwrap();

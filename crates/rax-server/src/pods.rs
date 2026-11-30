@@ -25,7 +25,7 @@ use http::{Method, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use rax_api::v1alpha1::{Condition, Gateway, Task, TaskSpec, TaskStatus, Workspace};
-use rax_api::{DEFAULT_TASK_IMAGE, condition, reason, to_yaml, validate_resources};
+use rax_api::{condition, reason, to_yaml, validate_resources};
 use rax_substrate::tls::{self, TlsOptions};
 use rustls::ClientConfig;
 use serde_json::{Value, json};
@@ -245,7 +245,7 @@ impl Default for PodOptions {
     fn default() -> Self {
         Self {
             namespace: "ax-tasks".into(),
-            default_task_image: DEFAULT_TASK_IMAGE.into(),
+            default_task_image: String::new(),
             env_from_secrets: Vec::new(),
             service_account: String::new(),
             default_cpu_limit: "500m".into(),
@@ -294,6 +294,10 @@ pub fn pod_manifest(
     } else {
         &profile.image
     };
+    if image.is_empty() {
+        // The caller validates the profile before building the pod.
+        tracing::warn!(name, "task profile names no image");
+    }
 
     let mut env: Vec<Value> = spec
         .env
@@ -508,7 +512,7 @@ fn set_condition(st: &mut TaskStatus, kind: &str, status: &str, reason: &str, me
 fn fail(task: &mut Task, err: &KubeError, context: &str, failed_reason: &str) -> Status {
     let st = task.status.get_or_insert_with(Default::default);
     let reason = if err.is_transient() {
-        reason::SUBSTRATE_UNAVAILABLE
+        "SubstrateUnavailable"
     } else {
         failed_reason
     };
@@ -547,7 +551,7 @@ impl PodRunner {
                 st,
                 condition::READY,
                 "False",
-                reason::INVALID_RESOURCES,
+                "InvalidResources",
                 e.to_string(),
             );
             return Err(Status::invalid_argument(format!(
@@ -913,7 +917,7 @@ mod tests {
         };
         let pod = pod_manifest(&t, None, &o, 1);
         let c = &pod["spec"]["containers"][0];
-        assert_eq!(c["image"], DEFAULT_TASK_IMAGE);
+        assert_eq!(c["image"], "");
         assert!(c["command"].is_null());
         assert_eq!(
             c["resources"]["limits"],
@@ -1098,7 +1102,7 @@ mod tests {
         assert!(
             st.conditions
                 .iter()
-                .any(|c| c.r#type == condition::READY && c.reason == reason::SUBSTRATE_UNAVAILABLE)
+                .any(|c| c.r#type == condition::READY && c.reason == "SubstrateUnavailable")
         );
     }
 }

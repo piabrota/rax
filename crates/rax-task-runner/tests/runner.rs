@@ -121,6 +121,7 @@ impl Harness {
             on_command_exit: Some(Box::new(move |e| {
                 let _ = exit_tx.try_send(e);
             })),
+            ..Default::default()
         };
         self.finished = Some(tokio::spawn(runner::run(cfg, async {
             let _ = stop_rx.await;

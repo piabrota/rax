@@ -8,6 +8,7 @@ pub mod format;
 pub mod router_tls;
 pub mod trace;
 pub mod tunnel;
+pub mod version;
 
 /// An error to print as `Error: ...` before exiting with status 1.
 pub type Error = String;
@@ -35,11 +36,12 @@ Available Commands:
                           (Ctrl-C is forwarded; press it twice quickly, or Ctrl-\, to exit locally)
   suspend task <name>     Suspend execution of a task and checkpoint state
   resume task <name>      Resume execution of a suspended task
+  promote task <name> --to <context> Promote a task to another cluster
   delete task <name>      Delete a task
   delete workspace <name> Delete a workspace
   delete gateway <name>   Delete a gateway
   delete model <name>     Delete a model
-  ctx, context            Show active Kubernetes context and AX connection
+  ctx, context [name]     List or switch active Kubernetes context
   tunnel <list|stop>      Manage background tunnels to Kubernetes clusters
   version                 Print RAX version
 
@@ -70,7 +72,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     // Commands that need no server.
     match opts.cmd.as_str() {
         "version" => {
-            println!("rax version v1alpha1");
+            println!("rax version {} (API v1alpha1)", version::string());
             return 0;
         }
         "help" | "-h" | "--help" => {
@@ -78,10 +80,23 @@ pub fn run(argv: Vec<String>) -> i32 {
             return 0;
         }
         "ctx" | "context" => {
-            commands::run_context(&opts.kube_context);
-            return 0;
+            return commands::run_context(&opts.kube_context, &opts.args).map_or_else(fail, |_| 0);
         }
         "tunnel" => return commands::run_tunnel(&opts.args).map_or_else(fail, |_| 0),
+        "promote" => {
+            // Answer help and usage errors before resolving a server.
+            match commands::parse_promote_args(&opts.args) {
+                Ok(flags) if flags.help => {
+                    println!("{}", commands::PROMOTE_USAGE);
+                    return 0;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    println!("{}", commands::PROMOTE_USAGE);
+                    return fail(e);
+                }
+            }
+        }
         "ssh" => {
             // Answer help and usage errors before resolving the server, which
             // may start a port-forward.
@@ -101,7 +116,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
 
     let known = [
-        "apply", "get", "describe", "suspend", "resume", "delete", "ssh",
+        "apply", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
     ];
     if !known.contains(&opts.cmd.as_str()) {
         eprintln!("unknown command: {}", opts.cmd);
@@ -148,6 +163,16 @@ pub fn run(argv: Vec<String>) -> i32 {
             "describe" => commands::run_describe(&server, &atespace, &opts.args).await,
             "suspend" => commands::run_suspend(&server, &atespace, &opts.args).await,
             "resume" => commands::run_resume(&server, &atespace, &opts.args).await,
+            "promote" => {
+                commands::run_promote(
+                    &server,
+                    &atespace,
+                    &opts.kube_context,
+                    &opts.namespace,
+                    &opts.args,
+                )
+                .await
+            }
             "delete" => commands::run_delete(&server, &atespace, &opts.args).await,
             "ssh" => {
                 // ssh leaves through process::exit so a blocked stdin read

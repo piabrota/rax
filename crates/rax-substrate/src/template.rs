@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 
 use rax_api::v1alpha1::ResourcesSpec;
-use rax_api::{DEFAULT_TASK_IMAGE, parse_cpu_millicores, parse_memory_bytes};
+use rax_api::{parse_cpu_millicores, parse_memory_bytes};
 
 use crate::ateapi::{
-    ActorTemplate, Container, DurableDirVolumeSource, EnvVar, HttpGetAction, ResourceMetadata,
-    ResourceRequirements, Resources, SnapshotConfig, SnapshotFidelity, SystemInfoDataSource,
-    SystemInfoVolumeSource, TrustBundleDataSource, Volume, VolumeMount, WakeupProbe,
+    ActorTemplate, Capabilities, Container, DurableDirVolumeSource, EnvVar, HttpGetAction,
+    ImageVolumeSource, ResourceMetadata, ResourceRequirements, Resources, SecurityContext,
+    SnapshotConfig, SnapshotFidelity, SystemInfoDataSource, SystemInfoVolumeSource,
+    TrustBundleDataSource, Volume, VolumeMount, WakeupProbe,
 };
 
 /// The trust bundles every task sandbox gets at
@@ -17,7 +18,11 @@ use crate::ateapi::{
 pub const EGRESS_TRUST_BUNDLES: [&str; 2] = ["egress-mitm.ate.dev", "system-roots.ate.dev"];
 
 /// The command the guest container runs when a template names none.
-pub const DEFAULT_GUEST_COMMAND: &str = "/usr/local/bin/ax-task-runner";
+pub const DEFAULT_GUEST_COMMAND: &str = "/usr/local/bin/ax-runner";
+
+/// The name of the read-only image volume that carries the runner when a
+/// template mounts one.
+pub const RUNNER_VOLUME_NAME: &str = "ax-runner";
 /// The CPU limit (1 core) for a task that sets none.
 pub const DEFAULT_CPU_MILLICORES: i64 = 1000;
 /// The memory limit (512 MiB) for a task that sets none.
@@ -68,11 +73,6 @@ pub fn build_actor_template(
     } else {
         atespace
     };
-    let image = if image.is_empty() {
-        DEFAULT_TASK_IMAGE
-    } else {
-        image
-    };
     let command = if command.is_empty() {
         vec![DEFAULT_GUEST_COMMAND.to_owned()]
     } else {
@@ -115,6 +115,12 @@ pub fn build_actor_template(
                     port: 80,
                 }),
                 ..Default::default()
+            }),
+            security_context: Some(SecurityContext {
+                capabilities: Some(Capabilities {
+                    add: vec!["SETUID".into(), "SETGID".into(), "CHOWN".into()],
+                    ..Default::default()
+                }),
             }),
             volume_mounts: vec![
                 VolumeMount {
@@ -165,6 +171,31 @@ pub fn build_actor_template(
     }
 }
 
+/// Makes `tmpl`'s container run the runner from `image`, a digest-pinned
+/// runner volume image, instead of the runner baked into the container image.
+/// Substrate mounts the image read-only at [`rax_api::RUNNER_MOUNT_PATH`], so
+/// the container image needs no RAX binaries. An empty image leaves the
+/// template unchanged.
+pub fn mount_runner_volume(tmpl: &mut ActorTemplate, image: &str) {
+    if image.is_empty() {
+        return;
+    }
+    tmpl.volumes.push(Volume {
+        name: RUNNER_VOLUME_NAME.to_owned(),
+        image: Some(ImageVolumeSource {
+            reference: image.to_owned(),
+        }),
+        ..Default::default()
+    });
+    for c in &mut tmpl.containers {
+        c.command = vec![format!("{}/rax-runner", rax_api::RUNNER_MOUNT_PATH)];
+        c.volume_mounts.push(VolumeMount {
+            name: RUNNER_VOLUME_NAME.to_owned(),
+            mount_path: rax_api::RUNNER_MOUNT_PATH.to_owned(),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,14 +204,14 @@ mod tests {
     #[test]
     fn builds_the_task_template() {
         let env = BTreeMap::from([("FOO".to_owned(), "BAR".to_owned())]);
-        let tmpl = build_actor_template("", "test-tmpl", "", &env, &[], "", None);
+        let tmpl = build_actor_template("", "test-tmpl", "img", &env, &[], "", None);
         let meta = tmpl.metadata.as_ref().unwrap();
         assert_eq!(meta.atespace, "default");
         assert_eq!(meta.name, "test-tmpl");
         assert_eq!(tmpl.containers.len(), 1);
         let c = &tmpl.containers[0];
         assert_eq!(c.name, "guest");
-        assert_eq!(c.image, DEFAULT_TASK_IMAGE);
+        assert_eq!(c.image, "img");
         assert_eq!(c.command, [DEFAULT_GUEST_COMMAND]);
         assert_eq!(
             c.env,
@@ -218,7 +249,7 @@ mod tests {
         let tmpl = build_actor_template(
             "",
             "test-tmpl",
-            "",
+            "img",
             &BTreeMap::new(),
             &[],
             "gs://ate-snapshots/ax/",
@@ -237,6 +268,34 @@ mod tests {
                 memory_bytes: memory,
             }),
         }
+    }
+
+    #[test]
+    fn mounts_the_runner_volume() {
+        let mut tmpl = build_actor_template("default", "t", "img", &BTreeMap::new(), &[], "", None);
+        assert_eq!(tmpl.containers[0].command, [DEFAULT_GUEST_COMMAND]);
+        mount_runner_volume(&mut tmpl, "runner@sha256:abc");
+        assert_eq!(
+            tmpl.volumes
+                .last()
+                .unwrap()
+                .image
+                .as_ref()
+                .unwrap()
+                .reference,
+            "runner@sha256:abc"
+        );
+        assert_eq!(tmpl.containers[0].command, ["/opt/ax/rax-runner"]);
+        assert!(
+            tmpl.containers[0]
+                .volume_mounts
+                .iter()
+                .any(|m| m.name == RUNNER_VOLUME_NAME && m.mount_path == "/opt/ax")
+        );
+        // An empty image leaves the template alone.
+        let before = tmpl.clone();
+        mount_runner_volume(&mut tmpl, "");
+        assert_eq!(tmpl, before);
     }
 
     #[test]

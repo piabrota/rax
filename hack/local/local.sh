@@ -432,7 +432,7 @@ resolve_substrate_release() {
 }
 
 # render substitutes only the AX_* variables in one of AX's E2E manifests.
-MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE)
+MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE)
 render() {
   local manifest="${AX_DIR}/test/e2e/manifests/$1" sed_args=() var
   for var in "${MANIFEST_VARS[@]}"; do
@@ -618,6 +618,14 @@ build_images() {
   esac
   AX_DEFAULT_TASK_IMAGE="$(push "${REGISTRY_ADDR}/ax-task-runner:local" "${AX_DIR}" \
     --build-arg BASE_IMAGE="${REGISTRY_ADDR}/ax-task-runner:base" -f "${AX_DIR}/test/e2e/Dockerfile.task-runner.e2e")"
+  case "${RUNNER}" in
+    rax)
+      AX_RUNNER_VOLUME_IMAGE="$(push "${REGISTRY_ADDR}/rax-runner-volume:local" "${REPO_ROOT}" -f "${REPO_ROOT}/Dockerfile.runner-volume")"
+      ;;
+    ax)
+      AX_RUNNER_VOLUME_IMAGE=""
+      ;;
+  esac
   case "${SERVER}" in
     rax)
       AX_SERVER_IMAGE="$(push "${REGISTRY_ADDR}/rax-server:local" "${REPO_ROOT}" -f "${REPO_ROOT}/Dockerfile.server")"
@@ -627,8 +635,9 @@ build_images() {
         --build-arg TARGETARCH="${NODE_ARCH}" -f "${AX_DIR}/Dockerfile.server")"
       ;;
   esac
-  export AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE
-  printf '  AX_SERVER_IMAGE=%s\n  AX_DEFAULT_TASK_IMAGE=%s\n' "${AX_SERVER_IMAGE}" "${AX_DEFAULT_TASK_IMAGE}" >&2
+  export AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE
+  printf '  AX_SERVER_IMAGE=%s\n  AX_DEFAULT_TASK_IMAGE=%s\n  AX_RUNNER_VOLUME_IMAGE=%s\n' \
+    "${AX_SERVER_IMAGE}" "${AX_DEFAULT_TASK_IMAGE}" "${AX_RUNNER_VOLUME_IMAGE}" >&2
 }
 
 deploy_control_plane() {

@@ -23,6 +23,7 @@ The port lands in four steps, each its own pull request:
 | 2 | `rax-server`: gRPC API, in-memory and PostgreSQL stores, distributed locks | done |
 | 3 | Substrate client, controller and reconciliation | done |
 | 4 | `rax` CLI, `rax-task-runner`, tunnel, end-to-end parity tests | done |
+| 5 | Parity with AX's current `main`: shared profile templates, runner push, workspace pre-warming, page tokens, `rax promote` | done |
 
 ## Layout
 
@@ -32,11 +33,11 @@ The port lands in four steps, each its own pull request:
 | `crates/rax-store` | `internal/store`, `internal/lock` | In-memory and PostgreSQL stores, in-memory and PostgreSQL locks |
 | `crates/rax-substrate` | `internal/substrate` | The Substrate control API client (gRPC over rustls), actor templates, readiness probes, and an in-memory Substrate for tests |
 | `crates/rax-otelenv` | `internal/telemetry/otelenv` | The `OTEL_*_EXPORTER` rules and the telemetry resource, shared by rax-server and the CLI |
-| `crates/rax-server` | `internal/server`, `internal/controller`, `internal/telemetry`, `internal/axattr`, `cmd/ax-server` | The gRPC service and `/healthz` on one port, the task reconciler, OpenTelemetry setup and Prometheus `/metrics`, and the `rax-server` binary |
+| `crates/rax-server` | `internal/server`, `internal/controller`, `internal/telemetry`, `internal/axattr`, `cmd/ax-server` | The gRPC service and `/healthz` on one port, the task and workspace managers, OpenTelemetry setup and Prometheus `/metrics`, and the `rax-server` binary |
 | `crates/rax-guest` | Substrate's `env/guest`, `internal/guest` | The guest data plane inside each task (process and filesystem services, which `ssh` uses) and its client |
-| `crates/rax-task-runner` | `runner`, `internal/metadata`, `internal/workspace`, `cmd/ax-task-runner` | The process inside every task container: workspace setup, the probe, metadata and guest server, and the supervised task command |
+| `crates/rax-task-runner` | `runner`, `internal/metadata`, `internal/workspace`, `cmd/ax-runner` | The process inside every task container: the pushed-work endpoints, workspace setup, the launcher contract, the probe, metadata and guest server, and the supervised task command |
 | `crates/rax-claude-code-runner` | `cmd/runners/claude-code-runner` | A task runner that turns `spec.config` into a headless `claude --print` session; the runner of the Claude Code image (`Dockerfile.claude-code`) |
-| `crates/rax-cli` | `cmd/ax`, `internal/tunnel` | The `rax` CLI: `apply`, `get`, `describe`, `suspend`, `resume`, `delete`, `ssh`, `ctx`, `tunnel`, `version`, with kubectl tunnels, router mTLS and `--trace` |
+| `crates/rax-cli` | `cmd/ax`, `internal/tunnel` | The `rax` CLI: `apply`, `get`, `describe`, `suspend`, `resume`, `promote`, `delete`, `ssh`, `ctx`, `tunnel`, `version`, with kubectl tunnels, router mTLS and `--trace` |
 
 The PostgreSQL store uses AX's schema and the same protobuf JSON documents,
 so RAX and AX can read each other's records.
@@ -53,11 +54,18 @@ protojson gives the Go implementation, and YAML is bridged through it.
 
 ```sh
 # Everything in memory, for a quick local run:
-cargo run -p rax-server -- --store memory:// --addr 127.0.0.1:8080
+cargo run -p rax-server -- --store memory:// --addr 127.0.0.1:8080 \
+  --router-url http://127.0.0.1:8081
 
 # Against PostgreSQL (the default store URL is postgres://ax@localhost:5432/ax):
-AX_STORE=postgres://rax@localhost:5432/rax cargo run -p rax-server
+AX_STORE=postgres://rax@localhost:5432/rax cargo run -p rax-server \
+  --router-url http://127.0.0.1:8081
 ```
+
+`--router-url` is the base URL of the actor router through which the server
+pushes work to each runner; `--runner-volume-image` optionally mounts a
+digest-pinned runner image into task containers. There is no server-wide task
+image: every Task gets one from `spec.profile` or from its Workspace.
 
 `curl localhost:8080/healthz` answers `ok`, and `curl localhost:9090/metrics`
 serves Prometheus metrics (`--metrics-addr`). Logs are JSON lines on stdout;
@@ -72,7 +80,7 @@ and shares its tunnels in `~/.ax/tunnels`:
 ```sh
 cargo install --path crates/rax-cli
 rax --server localhost:8080 apply -f task.yaml
-rax resume task my-task   # new tasks start Suspended; resume schedules and starts the actor
+rax resume task my-task   # new tasks start Suspended; resume pushes the task to its runner
 rax get tasks
 rax ssh my-task -- ls -la /workspace
 ```
@@ -85,11 +93,12 @@ the spans are exported over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 
 ## The task-runner image
 
-`Dockerfile.task-runner` builds a drop-in replacement for AX's
-`ax-task-runner` image: the same base image and tools, with the runner at
-`/usr/local/bin/ax-task-runner`, where actor templates expect it. Point
-`rax-server --default-task-image` (or `AX_DEFAULT_TASK_IMAGE`) at it, or set
-`spec.profile.image` per task.
+`Dockerfile.task-runner` builds the runner image: the same base image and
+tools, with the runner at `/usr/local/bin/ax-runner`, where actor templates
+expect it (with an `ax-task-runner` alias for older manifests). Set
+`spec.profile.image` per task. `Dockerfile.runner-volume` builds the read-only
+runner volume image that `--runner-volume-image` mounts into task containers,
+so task images need no RAX binaries.
 
 ## Running on a local cluster
 
@@ -119,10 +128,11 @@ defaults find it (`api.ate-system.svc.cluster.local:443`, with the mounted
 service account token and trust bundle). Elsewhere, point it at Substrate
 with `--substrate-endpoint`, and `--substrate-ca-file`,
 `--substrate-token-file`, `--substrate-insecure-tls` or
-`--substrate-plaintext` as needed. Like AX, each task gets an actor named
-after it and a per-task actor template named `<task>-tmpl-<digest>`.
-Setting `ATENET_ROUTER_ADDR` also probes workspace readiness through the
-router.
+`--substrate-plaintext` as needed. Like AX, each task gets an actor named after it and runs from a shared
+profile template named `ax-<digest>`. Setting `--router-url` lets the server
+push each task to its runner and wait for `WorkspaceReady`; without it tasks
+still suspend and resume, but readiness stays `Unknown` until the actor is
+read back.
 
 A published `rax-server` image (linux/amd64) is at
 `ghcr.io/piabrota/rax-server`: every push to `main` that changes the server's
@@ -143,7 +153,8 @@ pod in one namespace:
 |---|---|
 | created, or suspended | no pod running; a running one is deleted |
 | resumed | a new pod; the task's older pods are deleted first |
-| `Working`, `Queued` | the pod is `Running`, `Pending` |
+| `Running` | the pod is `Running` |
+| `Running` (pod pending) | the pod is `Pending` |
 | `Suspended` | the pod exited 0, or there is none |
 | `Failed` | the pod exited non-zero or cannot start (its image, a root user), or the task binds a gateway, which pods cannot enforce (`GatewayBindingFailed`); the Ready condition says why |
 | deleted | its pods are deleted |
@@ -170,16 +181,19 @@ refuses leaves the task `Pending`, to retry.
 
 ## Parity with AX
 
-**RAX covers everything AX ships**, as of AX's `main` at
-`6887762` (2026-11-14): the
-control plane (`ax-server`), the process inside each task container
-(`ax-task-runner`, including the guest services `ax ssh` talks to), the
-Claude Code runner and its image, and the CLI (`ax`, with its tunnels). The
-one AX package not ported, `internal/model`, is a Gemini client library that
-no AX binary uses. Counting AX's hand-written, non-test Go, 9,332 of 9,954
-lines (94%) have a Rust counterpart; the rest is `internal/model`. RAX also ports
-the part of Substrate's `env` module that AX's runner embeds (`guest`, about
-1,300 lines), so no Go runs inside a RAX task.
+**RAX covers the control plane, the runner and the CLI** as of AX's `main` at
+`0167125` (2026-11-29): the `ax-server` gRPC API and its task and workspace
+managers, the process inside each task container (`ax-runner`, including the
+guest services `ax ssh` talks to), the Claude Code runner and its image, and
+the CLI (`ax`, with its tunnels, `promote` and page tokens). The one AX package
+not ported, `internal/model`, is a Gemini client library that no AX binary
+uses. RAX also ports the part of Substrate's `env` module that AX's runner
+embeds (`guest`), so no Go runs inside a RAX task.
+
+AX's Kubernetes install helpers (`ax local`, `ax install`/`uninstall`, and
+`ax studio`) are not ported; RAX still deploys with the `hack/local` scripts
+below. The CLI's `ctx` lists and switches contexts and `promote` copies a task
+to another cluster.
 
 The API, the manifests, the PostgreSQL records, the actor templates, the
 task-runner's ports and endpoints, the guest gRPC services and the CLI's
@@ -191,34 +205,34 @@ and runner, and so on (see [What is tested](#what-is-tested)).
 
 | AX package | What it does | RAX | Status |
 |---|---|---|---|
-| `pkg/apis/v1alpha1`, `internal/apivalidation`, `internal/resources` | The per-resource protos (copied unchanged, linted with AX's `buf.yaml`), Task, Workspace, Gateway and Model types, YAML and JSON encoding, name and spec validation (a Gateway's egress rules: one kind per rule, no `*`, IP addresses or `localhost`, credentials only on `https` rules without wildcards, ports on `tlsPassthrough`), CPU and memory quantities | `rax-api` | done |
-| `internal/store`, `store/memory`, `store/postgres` | Resource store; PostgreSQL with AX's schema | `rax-store` | done (no TLS to PostgreSQL yet) |
-| `internal/lock`, `store/postgres/lock.go` | Per-resource locks; PostgreSQL leases with renewal and takeover | `rax-store` | done |
-| `internal/server` | The `ax.v1alpha1.AX` gRPC API (all 19 RPCs, Gateway CRUD included), actor-owned status, bound workspaces and gateways checked before a task is stored, immutable and idempotent `CreateWorkspace`, `Unimplemented` for fields not enforced yet (`spec.retry`, `ateActorTemplate` profiles, workspace profiles, `spec.setup.gateway`), live actor UIDs in status, `/healthz` | `rax-server` | done |
-| `cmd/ax-server` | Server binary, flags and environment | `rax-server` binary | done (same flags, `--metrics-addr` too) |
+| `pkg/apis/v1alpha1`, `internal/apivalidation`, `internal/resources` | The per-resource protos (copied unchanged, linted with AX's `buf.yaml`), Task, Workspace, Gateway and Model types, YAML and JSON encoding, name and spec validation (a Gateway's egress rules: one kind per rule, no `*`, IP addresses or `localhost`, credentials only on non-wildcard `https` rules, ports on `tlsPassthrough`), `ObjectRef` templates, page requests, CPU and memory quantities | `rax-api` | done |
+| `internal/store`, `store/memory`, `store/postgres` | Resource store; PostgreSQL with AX's schema, page-token paging and workspace status updates | `rax-store` | done (no TLS to PostgreSQL yet) |
+| `internal/lock`, `store/postgres/lock.go` | Shared and exclusive per-resource locks; PostgreSQL leases with renewal and takeover | `rax-store` | done |
+| `internal/server` | The `ax.v1alpha1.AX` gRPC API (all 19 RPCs, Gateway CRUD included), page tokens, actor-owned status, bound workspaces and gateways checked before a task is stored, tasks stored only after their actor exists, workspace pre-warming, live actor UIDs, `/healthz` | `rax-server` | done |
+| `cmd/ax-server` | Server binary, flags and environment, `--router-url` and `--runner-volume-image` | `rax-server` binary | done (same flags, `--metrics-addr` too) |
 | `internal/telemetry`, `internal/telemetry/otelenv`, `internal/axattr` | OpenTelemetry: OTLP traces (10% of new traces, parent based), metrics and events (stdout unless `OTEL_LOGS_EXPORTER` selects otlp), Prometheus `/metrics` on `:9090`, server and client spans and duration histograms for every RPC, JSON logs with trace IDs, `OTEL_*` settings that keep the default when invalid; AX's attribute names | `rax-server::telemetry`, `rax-otelenv`, `rax-server::axattr` | done (same settings, ports and names) |
 | `internal/substrate` | Substrate control API client (`substrate.ateapi.v1`, Substrate v1.0.0): TLS, token, retries, atespaces, templates with the cluster-wide snapshot location, actors, actor egress policies, tags | `rax-substrate` | done |
-| `internal/controller` | Task reconciler: per-task templates from the effective profile (task over workspace, never merged), explicit `Suspend`, `Resume` and `Delete`, a bound gateway's rules as the actor's `default` egress policy, the egress trust bundle, workspace readiness, delete cleanup | `rax-server::controller` | done |
-| `cmd/ax` | CLI: `apply`, `get`, `describe`, `suspend`, `resume`, `delete` (tasks, workspaces, gateways, models), `ssh`, `ctx`/`context`, `tunnel list`/`stop`, `version`, `--trace` | `rax-cli` (`rax`) | done (same flags, output and exit codes) |
+| `internal/controller` | Task and workspace managers: shared profile templates (task over workspace, never merged), runner push to `/runner/v1alpha1/{setup,task}`, workspace snapshot pre-warming and Tags, explicit `Suspend`, `Resume` and `Delete`, a bound gateway's rules as the actor's egress policy, the egress trust bundle, readiness, delete cleanup | `rax-server::controller` | done |
+| `cmd/ax` | CLI: `apply`, `get`, `describe`, `suspend`, `resume`, `promote`, `delete` (tasks, workspaces, gateways, models), `ssh`, `ctx`/`context` (list and switch), `tunnel list`/`stop`, `version`, `--trace` | `rax-cli` (`rax`) | done (same flags, output and exit codes) |
 | `internal/tunnel` | CLI tunnels: per-context state, `kubectl port-forward`, router TLS through a PodCertificateRequest, cached no longer than the certificate is valid | `rax-cli::tunnel`, `rax-cli::router_tls` | done (same state and cache files) |
 | `internal/guest` | Client for the in-actor guest daemon (`ax ssh`: exec, stdin, signals, Ctrl-C twice to leave) | `rax-guest::client` | done |
 | Substrate `env/guest` (embedded by AX's runner) | Guest daemon: process service with spooled output, stdin, signals, limits; filesystem service; reflection | `rax-guest` | done |
-| `cmd/ax-task-runner`, `runner` | The process inside each task container: runs setup, then supervises the task's commands, with the egress CA bundle trusted and a placeholder `GIT_ASKPASS` | `rax-task-runner` | done (same flags, `-flag` spellings too) |
-| `internal/metadata` | `/healthz`, `/readyz` and guest gRPC on one port; task and workspace YAML on loopback | `rax-task-runner::metadata` | done |
+| `cmd/ax-runner`, `runner` | The process inside each task container: accepts pushed tasks, writes the launcher contract files, runs setup, then supervises the task's commands or the image's launcher, with the egress CA bundle trusted and a placeholder `GIT_ASKPASS` | `rax-task-runner` | done (same flags, `-flag` spellings too) |
+| `internal/metadata` | `/healthz`, `/readyz?check=workspace`, the push endpoints and guest gRPC on one port; task, workspace and goal on loopback | `rax-task-runner::metadata` | done |
 | `internal/workspace` | Workspace setup on first run, failing the task on any error: git clones at a `ref` (branch, tag or commit) with retry, files, skills, setup commands with a 5-minute timeout, a first-run marker on the workspace volume (in `.git/.ax` or `.ax`, legacy markers migrated, symbolic links refused) | `rax-task-runner::workspace` | done |
 | `cmd/runners/claude-code-runner`, `Dockerfile.claude-code` | Task runner that builds a headless `claude --print` invocation from `spec.config` and the Workspace's MCP servers; the image with Claude Code installed | `rax-claude-code-runner`, `Dockerfile.claude-code`, `examples/claude-code` | done (same arguments, byte for byte in the ported tests) |
 | `internal/model` | Gemini client built from a Model resource (API key from secret or store) | none | not ported: no AX binary uses it |
-| `Dockerfile.*`, `deploy/`, `hack/`, `test/e2e` | Images, Kubernetes manifests, kind-based end-to-end tests | `Dockerfile.server`, `Dockerfile.task-runner`, `hack/local`, `tests/e2e_local.rs` | done, reusing AX's manifests and E2E suite: RAX images and a minikube/MicroK8s setup instead of kind, and a local replay of the suite |
+| `Dockerfile.*`, `deploy/`, `hack/`, `test/e2e` | Images, Kubernetes manifests, kind-based end-to-end tests | `Dockerfile.server`, `Dockerfile.task-runner`, `Dockerfile.runner-volume`, `hack/local`, `tests/e2e_local.rs` | done, reusing AX's manifests and E2E suite: RAX images and a minikube/MicroK8s setup instead of kind, and a local replay of the suite. The `ax local`/`install`/`studio` helpers are not ported |
 
 ### Known differences
 
 - PostgreSQL connections have no TLS: `sslmode=require` fails, `disable` works.
 - YAML is written with 2-space indentation where Go writes 4: in `get`
-  output, the runner's metadata endpoints and `AX_TASK_YAML`. The per-task
-  template digest therefore differs from AX's for the same task, so after
-  switching from AX to RAX, each task gets a new template the first time it
-  is reconciled.
-- The in-memory store lists newest first; AX's sorts by key.
+  output, `rax promote`'s push bodies and the runner's metadata endpoints. The
+  profile template digest is computed from the profile and runner image, so it
+  is unaffected.
+- The in-memory store lists newest first; AX's sorts by key. Tasks keep their
+  place when saved again, as they are immutable.
 - Conditions show `context: message` rather than gRPC's
   `rpc error: code = ... desc = ...` text. The CLI's own errors do use gRPC's
   text, so scripts matching `NotFound` and the like keep working.
@@ -226,7 +240,8 @@ and runner, and so on (see [What is tested](#what-is-tested)).
   the request deadline.
 - Without a CA file, the Substrate client trusts the Mozilla roots
   (webpki-roots) rather than the system roots.
-- The CLI is called `rax`, prints `rax version v1alpha1`, and names itself
+- The CLI is called `rax`, prints `rax version <version> (API v1alpha1)`
+  (`dev` unless built with `RAX_VERSION`), and names itself
   `rax` in usage and hints. `apply` treats an unset spec and an empty one as
   equal when deciding between `unchanged` and `configured`.
 - `apply` splits multi-document files on `---` lines rather than with a YAML
@@ -250,19 +265,22 @@ and runner, and so on (see [What is tested](#what-is-tested)).
   and to `ssh` processes directly rather than through its own environment,
   logs through `tracing` instead of `slog`, and waits at most 5 seconds for
   open connections on shutdown.
+- `rax local`, `rax install`/`uninstall` and `rax studio` are not ported: the
+  local cluster is still built by `hack/local`. The CLI's page tokens are the
+  same shape as AX's; lists follow them automatically.
 
 ### What is tested
 
-230 tests, all run in CI (`cargo test --all`, with a PostgreSQL 16 service).
+210 tests, all run in CI (`cargo test --all`, with a PostgreSQL 16 service).
 They port the Go tests for the packages above and add some of their own.
 
 | Suite | Tests | Covers |
 |---|---|---|
-| `rax-api` unit | 28 | YAML round trips and strict decoding (unknown fields rejected), lenient decoding, Workspace MCP and Model secret-key spellings, a Gateway's egress rules, task config, workspace and gateway binding, gateway egress validation, name/meta/task/file validation, resource validation, CPU and memory parsing |
-| `rax-store` unit | 12 | One conformance suite run on both the memory and the PostgreSQL store (CRUD for every kind, newest first, defaults, paging, not-found), concurrent schema creation, records with unknown fields, lock serialization, cancellation, lease renewal and takeover of expired leases, a crashed server's tasks kept and its locks freed after a restart, URL redaction |
-| `rax-server` unit | 23 | Telemetry sampler settings (kept on invalid values, described as Go describes them), slog-style times, event levels and attribute kinds; actor state to task phase and Ready, stored status keeps only AX's fields, `/healthz`, template naming and digest, the template name pattern, worker and router addresses, Go-style `:port` listen addresses; the pod runner's manifests, pod phases, retryable errors, one run per resume and label-scoped listing |
-| `rax-server` `tests/service.rs` | 25 | gRPC round trip over the real router, invalid names, workspace binding, gateway binding required, unimplemented fields refused, resuming tasks refused, live actor UIDs, immutable workspaces and workspace paging, Gateway create, update, get, list and delete (exists, missing, invalid, creation time kept), bound workspace required (missing, other atespace, store error), suspend and resume lifecycle, delete (terminating, cleanup failure, status write failure), suspend success and failure, actor state read from Substrate, new tasks start suspended, failed and transiently failed provisioning, a later success clearing a stored failure, a suspend cancelling a failed delete, creation time kept, concurrent creates serialized |
-| `rax-server` `tests/controller.rs` | 20 | Ports of AX's reconciler tests against an in-memory Substrate: actor named after the task, worker IP, default image, suspend and failed suspend, rejected template (bare Substrate message, no fallback), transient template failure, workspace readiness polled directly and through the router and kept across suspend and resume, no new template on status changes, resource limits and their failure paths, delete removes only the task's templates, waits for the actor, times out, transient failures and recovery, gateway rules as the egress policy (kept on later bindings, missing gateway failing), `ateActorTemplate` profiles used as they are, workspace profiles applied whole; plus a full create, resume, get, suspend and delete through the service |
+| `rax-api` unit | 29 | YAML round trips and strict decoding (unknown fields rejected), lenient decoding, Workspace MCP and Model secret-key spellings, a Gateway's egress rules, task config, workspace and gateway binding, gateway egress validation, name/meta/task/file validation, resource validation, CPU and memory parsing |
+| `rax-store` unit | 13 | One conformance suite run on both the memory and the PostgreSQL store (CRUD for every kind, newest first, defaults, paging, not-found), concurrent schema creation, records with unknown fields, lock serialization, cancellation, lease renewal and takeover of expired leases, a crashed server's tasks kept and its locks freed after a restart, URL redaction |
+| `rax-server` unit | 21 | Telemetry sampler settings (kept on invalid values, described as Go describes them), slog-style times, event levels and attribute kinds; actor state to task phase and Ready, stored status keeps only AX's fields, `/healthz`, template naming and digest, the template name pattern, worker and router addresses, Go-style `:port` listen addresses; the pod runner's manifests, pod phases, retryable errors, one run per resume and label-scoped listing |
+| `rax-server` `tests/service.rs` | 20 | gRPC round trip over the real router, page tokens, invalid names, profile-image requirements, workspace phase checks, tasks stored only after the actor exists, failed provisioning cleaning up, duplicate creates, suspend and resume, failed resume, delete terminating and cleanup failure, live actor state and UIDs, client identity ignored, immutable workspaces, setup steps requiring a profile, model and gateway NotFound, concurrent creates, gateway binding |
+| `rax-server` `tests/controller.rs` | 3 | Per-task template naming and the template pattern, and which workspaces need a pre-warmed snapshot |
 | `rax-server` `tests/telemetry.rs` | 9 | Ports of AX's telemetry tests against an in-process OTLP/gRPC collector: all signals exported with the resource, exporters turned off with `none`, events on stdout by default and on both with `otlp,console`, the 10% parent-based default sampler and invalid settings keeping it, trace-context-only propagation, `/metrics` with instruments and process metrics, JSON log lines with trace and span IDs and span fields |
 | `rax-substrate` unit | 11 | Retry and backoff rules, transient errors, template building (no snapshot location unless given), resource limits, TLS config, HTTP readiness probe |
 | `rax-substrate` `tests/client.rs` | 17 | Client against an in-memory Substrate: atespace, template and actor creation, revert or recreate of crashed actors, waiting out deleting actors, resume retries (`ResourceExhausted` not retried), delete polling, missing actors and timeout, template deletion retries, pagination, token re-read on every call |

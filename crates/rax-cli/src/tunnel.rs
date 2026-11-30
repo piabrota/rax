@@ -205,6 +205,26 @@ pub fn current_context(override_: &str) -> Result<String, String> {
     }
 }
 
+/// Every Kubernetes context, and which one is current. Empty when kubectl is
+/// not installed or the kubeconfig cannot be read.
+pub fn list_contexts() -> Vec<(String, bool)> {
+    let current = current_context("").unwrap_or_default();
+    let out = match Command::new("kubectl")
+        .args(["config", "get-contexts", "-o", "name"])
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        _ => return Vec::new(),
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| (n.to_owned(), n == current))
+        .collect()
+}
+
 fn process_alive(pid: u32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     unsafe { libc::kill(pid as i32, 0) == 0 }
