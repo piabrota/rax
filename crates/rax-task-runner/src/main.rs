@@ -28,7 +28,7 @@ struct Args {
     /// Read the Workspace YAML from this file instead of AX_WORKSPACE_YAML.
     #[arg(long)]
     workspace_file: Option<PathBuf>,
-    /// Where the launcher's goal, config, MCP and session files are written.
+    /// Where the launcher's goal, config and MCP files are written.
     #[arg(long)]
     run_dir: Option<PathBuf>,
     /// The image's launcher, started when a task has a goal but no commands.

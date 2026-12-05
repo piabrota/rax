@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { workspace = true, features = ["clock"] }
+futures-util.workspace = true
 http.workspace = true
 libc.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -19,6 +20,7 @@ opentelemetry_sdk = { workspace = true, features = ["trace"] }
 opentelemetry-otlp = { workspace = true, features = ["grpc-tonic", "trace"] }
 pbjson-types.workspace = true
 rand.workspace = true
+reqwest.workspace = true
 rax-api.workspace = true
 rax-guest.workspace = true
 rax-otelenv.workspace = true
