@@ -130,7 +130,7 @@ async fn fetch_manifest(raw_url: &str) -> Result<String, Error> {
         .await
         .map_err(|e| format!("fetching manifest: {}", e.without_url()))?;
     if response.status() != reqwest::StatusCode::OK {
-        return Err(format!("unexpected HTTP status {}", response.status()).into());
+        return Err(format!("unexpected HTTP status {}", response.status()));
     }
     let mut bytes = response.bytes_stream();
     use futures_util::StreamExt;
@@ -138,11 +138,11 @@ async fn fetch_manifest(raw_url: &str) -> Result<String, Error> {
     while let Some(chunk) = bytes.next().await {
         let chunk = chunk.map_err(|e| format!("reading manifest response: {}", e.without_url()))?;
         if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
-            return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes").into());
+            return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"));
         }
         body.extend_from_slice(&chunk);
     }
-    String::from_utf8(body).map_err(|e| format!("manifest is not valid UTF-8: {e}").into())
+    String::from_utf8(body).map_err(|e| format!("manifest is not valid UTF-8: {e}"))
 }
 
 /// Splits a YAML stream into its documents, keeping the text of each.

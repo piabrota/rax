@@ -572,18 +572,10 @@ mod tests {
     #[test]
     fn gateways() {
         use crate::substrate::ateapi::v1::{
-            AllPorts, CredentialHeader, HttpRule, HttpsRule, TlsPassthroughRule,
+            AllPorts, CredentialHeader, HttpRuleEffects, HttpsRule, TlsPassthroughRule,
         };
         use crate::v1alpha1::GatewaySpec;
         let names = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let http = |effects: Option<HttpRuleEffects>, h: &[&str]| EgressRule {
-            http: Some(HttpRule {
-                hostnames: names(h),
-                effects,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
         let https = |effects: Option<HttpRuleEffects>, h: &[&str]| EgressRule {
             https: Some(HttpsRule {
                 hostnames: names(h),
