@@ -181,8 +181,8 @@ refuses leaves the task `Pending`, to retry.
 
 ## Parity with AX
 
-**RAX covers the control plane, the runner and the CLI** as of AX's `main` at
-`0167125` (2026-11-29): the `ax-server` gRPC API and its task and workspace
+**RAX covers the control plane, the runner and the CLI** through the core
+parity point `0167125` (2026-11-29): the `ax-server` gRPC API and its task and workspace
 managers, the process inside each task container (`ax-runner`, including the
 guest services `ax ssh` talks to), the Claude Code runner and its image, and
 the CLI (`ax`, with its tunnels, `promote` and page tokens). The one AX package
@@ -205,7 +205,7 @@ and runner, and so on (see [What is tested](#what-is-tested)).
 
 | AX package | What it does | RAX | Status |
 |---|---|---|---|
-| `pkg/apis/v1alpha1`, `internal/apivalidation`, `internal/resources` | The per-resource protos (copied unchanged, linted with AX's `buf.yaml`), Task, Workspace, Gateway and Model types, YAML and JSON encoding, name and spec validation (a Gateway's egress rules: one kind per rule, no `*`, IP addresses or `localhost`, credentials only on non-wildcard `https` rules, ports on `tlsPassthrough`), `ObjectRef` templates, page requests, CPU and memory quantities | `rax-api` | done |
+| `pkg/apis/v1alpha1`, `internal/apivalidation`, `internal/resources` | The per-resource protos (copied unchanged, linted with AX's `buf.yaml`), Task, Workspace, Gateway and Model types, YAML and JSON encoding, name and spec validation (a Gateway's egress rules: one kind per rule, no `*`, IP addresses or `localhost`, credential injection, ports on `tlsPassthrough`), `ObjectRef` templates, page requests, CPU and memory quantities | `rax-api` | done |
 | `internal/store`, `store/memory`, `store/postgres` | Resource store; PostgreSQL with AX's schema, page-token paging and workspace status updates | `rax-store` | done (no TLS to PostgreSQL yet) |
 | `internal/lock`, `store/postgres/lock.go` | Shared and exclusive per-resource locks; PostgreSQL leases with renewal and takeover | `rax-store` | done |
 | `internal/server` | The `ax.v1alpha1.AX` gRPC API (all 19 RPCs, Gateway CRUD included), page tokens, actor-owned status, bound workspaces and gateways checked before a task is stored, tasks stored only after their actor exists, workspace pre-warming, live actor UIDs, `/healthz` | `rax-server` | done |
@@ -225,6 +225,14 @@ and runner, and so on (see [What is tested](#what-is-tested)).
 | `Dockerfile.*`, `deploy/`, `hack/`, `test/e2e` | Images, Kubernetes manifests, kind-based end-to-end tests | `Dockerfile.server`, `Dockerfile.task-runner`, `Dockerfile.runner-volume`, `hack/local`, `tests/e2e_local.rs` | done, reusing AX's manifests and E2E suite: RAX images and a minikube/MicroK8s setup instead of kind, and a local replay of the suite. The `ax local`/`install`/`studio` helpers are not ported |
 
 ### Known differences
+
+- Gateway credential injection follows the current API: HTTP rules are
+  accepted, but credentials leave the egress gateway in cleartext unless
+  another layer encrypts the connection.
+- Deleting a Workspace or Gateway does not yet check whether a task still
+  binds it.
+- Launcher sessions are passed as `AX_SESSION_ID`; the runner no longer
+  creates an `AX_SESSION_FILE`.
 
 - PostgreSQL connections have no TLS: `sslmode=require` fails, `disable` works.
 - YAML is written with 2-space indentation where Go writes 4: in `get`

@@ -17,6 +17,8 @@ prost-build = "0.14"
 prost-types = "0.14"
 protox = "0.10"
 regex = "1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 num-bigint = "0.4"
 num-rational = "0.4"
 num-traits = "0.2"

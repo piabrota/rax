@@ -1,6 +1,7 @@
 //! The commands.
 
 use std::io::Write;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use rax_api::v1alpha1::{
@@ -70,19 +71,78 @@ fn meta_of(m: &Option<ObjectMeta>) -> (&str, &str) {
 
 /// Reads the manifest named by `-f`/`--file`, or stdin for `-`. `None` when
 /// there is no such flag.
-fn manifest_from_args(args: &[String]) -> Result<Option<String>, Error> {
+async fn manifest_from_args(args: &[String]) -> Result<Option<String>, Error> {
     let Some(i) = args.iter().position(|a| a == "-f" || a == "--file") else {
         return Ok(None);
     };
     let Some(path) = args.get(i + 1) else {
-        return Err("-f requires a file path (or - for stdin)".into());
+        return Err("-f requires a file path, URL, or - for stdin".into());
     };
     let data = if path == "-" {
-        std::io::read_to_string(std::io::stdin())
+        std::io::read_to_string(std::io::stdin()).map_err(|e| format!("reading stdin: {e}"))?
+    } else if is_manifest_url(path) {
+        fetch_manifest(path).await?
     } else {
-        std::fs::read_to_string(path)
+        std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?
     };
-    data.map(Some).map_err(|e| format!("reading {path}: {e}"))
+    Ok(Some(data))
+}
+
+const MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_MANIFEST_BYTES: usize = 4 << 20;
+
+fn is_manifest_url(path: &str) -> bool {
+    path.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || path
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn manifest_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(MANIFEST_FETCH_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error("stopped after 10 redirects");
+                }
+                if attempt
+                    .previous()
+                    .last()
+                    .is_some_and(|url| url.scheme() == "https")
+                    && attempt.url().scheme() != "https"
+                {
+                    return attempt.error("refusing redirect from https to a less secure scheme");
+                }
+                attempt.follow()
+            }))
+            .build()
+            .expect("manifest HTTP client configuration is valid")
+    })
+}
+
+async fn fetch_manifest(raw_url: &str) -> Result<String, Error> {
+    let response = manifest_http_client()
+        .get(raw_url)
+        .send()
+        .await
+        .map_err(|e| format!("fetching manifest: {}", e.without_url()))?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!("unexpected HTTP status {}", response.status()));
+    }
+    let mut bytes = response.bytes_stream();
+    use futures_util::StreamExt;
+    let mut body = Vec::new();
+    while let Some(chunk) = bytes.next().await {
+        let chunk = chunk.map_err(|e| format!("reading manifest response: {}", e.without_url()))?;
+        if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+            return Err(format!("manifest exceeds {MAX_MANIFEST_BYTES} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| format!("manifest is not valid UTF-8: {e}"))
 }
 
 /// Splits a YAML stream into its documents, keeping the text of each.
@@ -127,7 +187,9 @@ pub fn split_documents(data: &str) -> Vec<Option<String>> {
 /// when it was given: it fills in missing atespaces and must match the ones
 /// set. Without it the server defaults missing atespaces.
 pub async fn run_apply(server: &str, atespace: Option<&str>, args: &[String]) -> Result<(), Error> {
-    let data = manifest_from_args(args)?.ok_or("missing required flag: -f <file>")?;
+    let data = manifest_from_args(args)
+        .await?
+        .ok_or("missing required flag: -f <file>")?;
     let mut client = client(server)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     // Manifests are parsed here and sent one resource at a time through the

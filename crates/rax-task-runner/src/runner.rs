@@ -40,11 +40,12 @@ pub const CA_BUNDLE_ENV: [&str; 5] = [
 pub const WORKSPACE_ENV: &str = "AX_WORKSPACE";
 
 /// The launcher contract: a task without `spec.commands` hands its goal,
-/// config, MCP servers and session to the image's launcher as files.
+/// config and MCP servers to the image's launcher as files and its session
+/// identifier as an environment variable.
 pub const GOAL_FILE_ENV: &str = "AX_GOAL_FILE";
 pub const CONFIG_FILE_ENV: &str = "AX_CONFIG_FILE";
 pub const MCP_CONFIG_FILE_ENV: &str = "AX_MCP_CONFIG_FILE";
-pub const SESSION_FILE_ENV: &str = "AX_SESSION_FILE";
+pub const SESSION_ID_ENV: &str = "AX_SESSION_ID";
 pub const OUTPUT_FILE_ENV: &str = "AX_OUTPUT_FILE";
 
 /// Where the runner looks for the image's launcher.
@@ -141,7 +142,7 @@ pub struct Config {
     pub ax_dir: Option<PathBuf>,
     /// A file of CA certificates to trust for outbound TLS.
     pub ca_bundle: Option<PathBuf>,
-    /// Where the goal, config, MCP and session files are written. `None`
+    /// Where the goal, config and MCP files are written. `None`
     /// means [`DEFAULT_RUN_DIR`].
     pub run_dir: Option<PathBuf>,
     /// The image's launcher. `None` means [`DEFAULT_LAUNCHER_PATH`].
@@ -388,8 +389,9 @@ struct LauncherFiles {
     digest: String,
 }
 
-/// Writes the task's goal, config, the Workspace's MCP servers and the session
-/// ID under `run_dir`, and makes the output file's directory.
+/// Writes the task's goal, config and the Workspace's MCP servers under
+/// `run_dir`, and makes the output file's directory. The session identifier
+/// is passed directly in the launcher's environment.
 fn write_launcher_files(
     run_dir: Option<&Path>,
     ws_path: &str,
@@ -417,7 +419,6 @@ fn write_launcher_files(
         ),
         (CONFIG_FILE_ENV, "config.json", config.to_string()),
         (MCP_CONFIG_FILE_ENV, "mcp.json", mcp.to_string()),
-        (SESSION_FILE_ENV, "session-id", spec.session_id.clone()),
     ];
     let dir = ensure_run_dir(run_dir)?;
     let mut out = LauncherFiles {
@@ -433,6 +434,9 @@ fn write_launcher_files(
             .push((env.to_owned(), p.to_string_lossy().into_owned()));
         h.update(format!("{name}={}:{data};", data.len()).as_bytes());
     }
+    out.env
+        .push((SESSION_ID_ENV.into(), spec.session_id.clone()));
+    h.update(format!("session-id={}:{};", spec.session_id.len(), spec.session_id).as_bytes());
     let output = Path::new(ws_path).join(".ax").join("output");
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)

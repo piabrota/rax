@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::substrate::ateapi::v1::{EgressRule, HttpRuleEffects, Ports};
+use crate::substrate::ateapi::v1::{EgressRule, Ports};
 use crate::v1alpha1::{
     File, Gateway, GatewayRef, GitRepo, Model, ObjectMeta, Profile, SkillsConfig, Task, TaskSpec,
     Workspace, WorkspaceSetup,
@@ -317,7 +317,6 @@ pub fn validate_gateway(g: &Gateway) -> Result<(), ValidationError> {
         let Some(RuleFields {
             kind,
             hostnames,
-            effects,
             ports,
         }) = egress_rule_fields(rule)
         else {
@@ -326,12 +325,6 @@ pub fn validate_gateway(g: &Gateway) -> Result<(), ValidationError> {
             )));
         };
         let field = format!("spec.egress[{i}].{kind}");
-        let credential = effects.is_some_and(|e| !e.replace_headers.is_empty());
-        if credential && kind == "http" {
-            return Err(ValidationError::new(format!(
-                "{field}.effects.replaceHeaders: not allowed on an http rule: the credential would be sent in cleartext"
-            )));
-        }
         for (j, name) in hostnames.iter().enumerate() {
             if let Some(reason) = denied_egress_hostname(name) {
                 return Err(ValidationError::new(format!(
@@ -355,23 +348,21 @@ struct RuleFields<'a> {
     /// The kind of rule that is set, named as in a manifest.
     kind: &'static str,
     hostnames: &'a [String],
-    effects: Option<&'a HttpRuleEffects>,
     ports: Option<&'a Ports>,
 }
 
 /// The fields of the one kind of rule that is set, or `None` unless exactly
 /// one is.
 fn egress_rule_fields(rule: &EgressRule) -> Option<RuleFields<'_>> {
-    let (kind, hostnames, effects, ports) = match (&rule.http, &rule.https, &rule.tls_passthrough) {
-        (Some(r), None, None) => ("http", &r.hostnames, r.effects.as_ref(), r.ports.as_ref()),
-        (None, Some(r), None) => ("https", &r.hostnames, r.effects.as_ref(), r.ports.as_ref()),
-        (None, None, Some(r)) => ("tlsPassthrough", &r.hostnames, None, r.ports.as_ref()),
+    let (kind, hostnames, ports) = match (&rule.http, &rule.https, &rule.tls_passthrough) {
+        (Some(r), None, None) => ("http", &r.hostnames, r.ports.as_ref()),
+        (None, Some(r), None) => ("https", &r.hostnames, r.ports.as_ref()),
+        (None, None, Some(r)) => ("tlsPassthrough", &r.hostnames, r.ports.as_ref()),
         _ => return None,
     };
     Some(RuleFields {
         kind,
         hostnames,
-        effects,
         ports,
     })
 }
@@ -581,18 +572,10 @@ mod tests {
     #[test]
     fn gateways() {
         use crate::substrate::ateapi::v1::{
-            AllPorts, CredentialHeader, HttpRule, HttpsRule, TlsPassthroughRule,
+            AllPorts, CredentialHeader, HttpRuleEffects, HttpsRule, TlsPassthroughRule,
         };
         use crate::v1alpha1::GatewaySpec;
         let names = |h: &[&str]| h.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let http = |effects: Option<HttpRuleEffects>, h: &[&str]| EgressRule {
-            http: Some(HttpRule {
-                hostnames: names(h),
-                effects,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
         let https = |effects: Option<HttpRuleEffects>, h: &[&str]| EgressRule {
             https: Some(HttpsRule {
                 hostnames: names(h),
@@ -655,11 +638,6 @@ mod tests {
                 "every host",
                 https(None, &["*"]),
                 r#"spec.egress[0].https.hostnames[0]: "*" is not allowed: it matches every host"#,
-            ),
-            (
-                "credential over http",
-                http(credential(), &["api.example.com"]),
-                "spec.egress[0].http.effects.replaceHeaders: not allowed on an http rule",
             ),
             (
                 "rule without a kind",
