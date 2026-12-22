@@ -2,9 +2,8 @@
 //! execs through the guest client against a running runner.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,7 +15,10 @@ use rax_guest::{Client, ExecOptions};
 use rax_task_runner::metadata::{Server, ServerOptions};
 use rax_task_runner::runner::{self, CommandExit, Config};
 use rax_task_runner::workspace::{INITIALIZED_MARKER_FILENAME, workspace_marker_path};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+};
 
 fn http(
     addr: SocketAddr,
@@ -46,20 +48,6 @@ async fn get_async(addr: SocketAddr, path: &'static str) -> std::io::Result<(u16
     tokio::task::spawn_blocking(move || http(addr, "GET", path, ""))
         .await
         .unwrap()
-}
-
-fn free_port() -> u16 {
-    // The runner binds after this function returns. Pick distinct ports below
-    // Linux's default ephemeral range so HTTP clients don't take one first.
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = (std::process::id() % 20_000) * 3343;
-    for _ in 0..20_000 {
-        let port = 10_000 + ((start + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free ports for the runner tests");
 }
 
 fn local(port: u16) -> SocketAddr {
@@ -109,8 +97,8 @@ impl Harness {
             task: task("lib-task", &ws_path),
             ws_path,
             _dir: dir,
-            port: free_port(),
-            metadata_port: free_port(),
+            port: 0,
+            metadata_port: 0,
             workspace: None,
             ca_bundle: None,
             stop: None,
@@ -123,15 +111,19 @@ impl Harness {
         self.task.spec.as_mut().unwrap()
     }
 
+    async fn bind(&mut self) -> (TcpListener, TcpListener) {
+        let probe = TcpListener::bind(local(0)).await.unwrap();
+        let metadata = TcpListener::bind(local(0)).await.unwrap();
+        self.port = probe.local_addr().unwrap().port();
+        self.metadata_port = metadata.local_addr().unwrap().port();
+        (probe, metadata)
+    }
+
     async fn start(&mut self) {
-        // A restarted runner uses fresh listeners while retaining its workspace.
-        self.port = free_port();
-        self.metadata_port = free_port();
+        let (probe, metadata) = self.bind().await;
         let (exit_tx, exit_rx) = mpsc::channel(1);
         let (stop_tx, stop_rx) = oneshot::channel();
         let cfg = Config {
-            port: self.port,
-            metadata_port: self.metadata_port,
             task: Some(self.task.clone()),
             workspace: self.workspace.clone(),
             ax_dir: Some(self.ax_dir.clone()),
@@ -142,9 +134,14 @@ impl Harness {
             })),
             ..Default::default()
         };
-        self.finished = Some(tokio::spawn(runner::run(cfg, async {
-            let _ = stop_rx.await;
-        })));
+        self.finished = Some(tokio::spawn(runner::run_on_listeners(
+            cfg,
+            probe,
+            metadata,
+            async {
+                let _ = stop_rx.await;
+            },
+        )));
         self.stop = Some(stop_tx);
         self.exited = Some(exit_rx);
         self.wait_healthy().await;
@@ -152,7 +149,10 @@ impl Harness {
 
     async fn wait_healthy(&self) {
         for _ in 0..250 {
-            if get_async(local(self.port), "/healthz").await.is_ok() {
+            if get_async(local(self.port), "/healthz")
+                .await
+                .is_ok_and(|(code, _)| code == 200)
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -230,7 +230,7 @@ async fn reports_exit_code_and_keeps_serving() {
 
 #[tokio::test]
 async fn pushes_wait_for_setup_and_replay_the_result() {
-    let h = Harness::new();
+    let mut h = Harness::new();
     let mut task = h.task.clone();
     task.spec.as_mut().unwrap().commands = vec!["true".into()];
     let workspace = Workspace {
@@ -252,17 +252,18 @@ async fn pushes_wait_for_setup_and_replay_the_result() {
         rax_api::to_yaml(&task).unwrap(),
         rax_api::to_yaml(&workspace).unwrap()
     );
+    let (probe, metadata) = h.bind().await;
     let (stop, stopped) = oneshot::channel();
-    let run = tokio::spawn(runner::run(
+    let run = tokio::spawn(runner::run_on_listeners(
         Config {
-            port: h.port,
-            metadata_port: h.metadata_port,
             ax_dir: Some(h.ax_dir.clone()),
             run_dir: Some(h._dir.path().join("run")),
             await_push: true,
             drop_privileges: Some(false),
             ..Default::default()
         },
+        probe,
+        metadata,
         async {
             let _ = stopped.await;
         },
@@ -293,7 +294,7 @@ async fn pushes_wait_for_setup_and_replay_the_result() {
 
 #[tokio::test]
 async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
-    let h = Harness::new();
+    let mut h = Harness::new();
     let ca_bundle = h.ax_dir.join("ca.pem");
     std::fs::create_dir_all(&h.ax_dir).unwrap();
     std::fs::write(&ca_bundle, "fixture CA bundle").unwrap();
@@ -314,17 +315,18 @@ async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
         ..Default::default()
     };
     let manifest = rax_api::to_yaml(&workspace).unwrap();
+    let (probe, metadata) = h.bind().await;
     let (stop, stopped) = oneshot::channel();
-    let run = tokio::spawn(runner::run(
+    let run = tokio::spawn(runner::run_on_listeners(
         Config {
-            port: h.port,
-            metadata_port: h.metadata_port,
             ax_dir: Some(h.ax_dir.clone()),
             ca_bundle: Some(ca_bundle.clone()),
             await_push: true,
             setup_workspace_path: Some(h.ws_path.clone()),
             ..Default::default()
         },
+        probe,
+        metadata,
         async {
             let _ = stopped.await;
         },
@@ -528,15 +530,16 @@ async fn setup_failure_aborts_before_starting_command() {
         ..Default::default()
     });
     h.spec().commands = vec!["sh".into(), "-c".into(), format!("touch {}", ran.display())];
+    let (probe, metadata) = h.bind().await;
     let cfg = Config {
-        port: h.port,
-        metadata_port: h.metadata_port,
         task: Some(h.task.clone()),
         workspace: h.workspace.clone(),
         ax_dir: Some(h.ax_dir.clone()),
         ..Default::default()
     };
-    let err = runner::run(cfg, std::future::pending()).await.unwrap_err();
+    let err = runner::run_on_listeners(cfg, probe, metadata, std::future::pending())
+        .await
+        .unwrap_err();
     assert!(err.contains("setup-boom"), "{err}");
     assert!(!ran.exists(), "the command started although setup failed");
 }

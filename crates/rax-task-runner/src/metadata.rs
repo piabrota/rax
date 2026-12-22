@@ -127,6 +127,16 @@ impl Server {
                     ),
                 )
             })?;
+        Self::start_on(probe_lis, metadata_lis, task, workspace, opts)
+    }
+
+    pub(crate) fn start_on(
+        probe_lis: TcpListener,
+        metadata_lis: TcpListener,
+        task: Option<Task>,
+        workspace: Option<Workspace>,
+        opts: ServerOptions,
+    ) -> std::io::Result<Self> {
         let probe_addr = probe_lis.local_addr()?;
         let metadata_addr = metadata_lis.local_addr()?;
         let (pushes, push_rx) = mpsc::channel(2);

@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime};
 use rax_api::EGRESS_TRUST_BUNDLE_PATH;
 use rax_api::v1alpha1::{McpConfig, Task, TaskSpec, Workspace};
 use sha2::{Digest, Sha256};
-use tokio::process::{Child, Command};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+};
 
 use crate::metadata::{Server, ServerOptions};
 use crate::workspace::{DEFAULT_AX_DIR, setup_workspace_with_env};
@@ -163,7 +166,25 @@ pub struct Config {
 }
 
 /// Runs the task-runner lifecycle until `shutdown` completes.
-pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+    run_inner(cfg, None, shutdown).await
+}
+
+/// Runs on two listeners the caller has already bound, for embedding.
+pub async fn run_on_listeners(
+    cfg: Config,
+    probe: TcpListener,
+    metadata: TcpListener,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    run_inner(cfg, Some((probe, metadata)), shutdown).await
+}
+
+async fn run_inner(
+    mut cfg: Config,
+    listeners: Option<(TcpListener, TcpListener)>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     let port = if cfg.port == 0 {
         DEFAULT_PORT
     } else {
@@ -184,7 +205,7 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         .unwrap_or_else(|| PathBuf::from(EGRESS_TRUST_BUNDLE_PATH));
     let askpass = link_git_askpass(&ax_dir);
     if cfg.await_push {
-        return run_pushed(cfg, port, metadata_port, ca_bundle, shutdown).await;
+        return run_pushed(cfg, port, metadata_port, ca_bundle, listeners, shutdown).await;
     }
 
     let mut task = cfg.task.clone();
@@ -215,7 +236,8 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         ws_path,
     );
     let guest_env: HashMap<String, String> = task_env.iter().cloned().collect();
-    let server = Server::start(
+    let server = start_server(
+        listeners,
         port,
         task.clone(),
         cfg.workspace.clone(),
@@ -252,6 +274,19 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
     result
 }
 
+async fn start_server(
+    listeners: Option<(TcpListener, TcpListener)>,
+    port: u16,
+    task: Option<Task>,
+    workspace: Option<Workspace>,
+    options: ServerOptions,
+) -> std::io::Result<Server> {
+    match listeners {
+        Some((probe, metadata)) => Server::start_on(probe, metadata, task, workspace, options),
+        None => Server::start(port, task, workspace, options).await,
+    }
+}
+
 /// Serves the probe port until the server pushes a task. A pushed workspace
 /// is set up first, so a snapshot of the actor holds the prepared workspace.
 async fn run_pushed(
@@ -259,13 +294,15 @@ async fn run_pushed(
     port: u16,
     metadata_port: u16,
     ca_bundle: PathBuf,
+    listeners: Option<(TcpListener, TcpListener)>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     tracing::info!(
         port,
         "initializing AX task runner; waiting for work from ax-server"
     );
-    let server = Server::start(
+    let server = start_server(
+        listeners,
         port,
         None,
         None,
