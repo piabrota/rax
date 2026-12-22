@@ -121,6 +121,7 @@ pub fn build_actor_template(
                     add: vec!["SETUID".into(), "SETGID".into(), "CHOWN".into()],
                     ..Default::default()
                 }),
+                ..Default::default()
             }),
             volume_mounts: vec![
                 VolumeMount {

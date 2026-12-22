@@ -19,6 +19,7 @@ rax-api.workspace = true
 hex.workspace = true
 sha2.workspace = true
 rax-guest.workspace = true
+rustix = { version = "1.1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml_ng.workspace = true

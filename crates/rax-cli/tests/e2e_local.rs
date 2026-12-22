@@ -150,6 +150,8 @@ impl Lifecycle for LocalRunners {
                     metadata_port,
                     ax_dir: Some(ax_dir),
                     await_push: true,
+                    setup_workspace_path: Some(ws_dir.clone()),
+                    run_dir: Some(actor_dir.join("run")),
                     prepare_task: Some(Box::new(move |mut task, _ws| {
                         let spec = task.spec.get_or_insert_default();
                         let name = spec
@@ -294,6 +296,10 @@ async fn stack() -> Stack {
                 .arg(format!("--substrate-endpoint={substrate_addr}"))
                 .arg("--substrate-plaintext")
                 .arg(format!("--router-url=http://{router_addr}"))
+                .arg(format!(
+                    "--runner-volume-image=local/runner@sha256:{}",
+                    "0".repeat(64)
+                ))
                 .spawn()
                 .expect("starting the external server");
             external = Some(ServerProcess(child));
@@ -381,13 +387,13 @@ impl Stack {
         out
     }
 
-    async fn apply(&self, atespace: &str, manifest: &str) -> String {
+    async fn create(&self, atespace: &str, manifest: &str) -> String {
         let path = self
             .root
             .path()
             .join(format!("manifest-{}.yaml", free_port()));
         std::fs::write(&path, manifest).unwrap();
-        self.must(atespace, &["apply", "-f", path.to_str().unwrap()])
+        self.must(atespace, &["create", "-f", path.to_str().unwrap()])
             .await
     }
 
@@ -483,25 +489,26 @@ async fn workspace_gateway_and_model_crud() {
     let repo = sample_repo(s.root.path());
     let ws = |env: &str| {
         format!(
-            "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-crud\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    git:\n    - name: origin\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: config/settings.json\n      content: '{{\"env\":\"{env}\"}}'\n    skills:\n      path: /workspace/.agents/skills\n  mcp:\n    servers:\n    - name: local-mcp\n      endpoint: http://localhost:9000\n"
+            "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-crud\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    git:\n    - name: origin\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: config/settings.json\n      content: '{{\"env\":\"{env}\"}}'\n    skills:\n      path: .agents/skills\n  mcp:\n    servers:\n    - name: local-mcp\n      endpoint: http://localhost:9000\n"
         )
     };
     let r = "workspace.ax.io/ws-crud";
     assert_contains(
-        "first apply",
-        &s.apply("default", &ws("e2e-v1")).await,
+        "first create",
+        &s.create("default", &ws("e2e-v1")).await,
         &[&format!("{r} created")],
     );
-    assert_contains(
-        "re-apply",
-        &s.apply("default", &ws("e2e-v1")).await,
-        &[&format!("{r} unchanged")],
-    );
+    let duplicate = s.root.path().join("ws-duplicate.yaml");
+    std::fs::write(&duplicate, ws("e2e-v1")).unwrap();
+    let (ok, _, out) = s
+        .run("default", &["create", "-f", duplicate.to_str().unwrap()])
+        .await;
+    assert!(!ok && out.contains("AlreadyExists"), "{out}");
     // Workspaces are immutable.
     let path = s.root.path().join("ws-v2.yaml");
     std::fs::write(&path, ws("e2e-v2")).unwrap();
     let (ok, _, out) = s
-        .run("default", &["apply", "-f", path.to_str().unwrap()])
+        .run("default", &["create", "-f", path.to_str().unwrap()])
         .await;
     assert!(!ok, "{out}");
     assert_contains("modified", &out, &["already exists and is immutable"]);
@@ -537,20 +544,16 @@ async fn workspace_gateway_and_model_crud() {
     };
     let r = "gateway.ax.io/gw-crud";
     assert_contains(
-        "first apply",
-        &s.apply("default", &gateway("a.example.com")).await,
+        "first create",
+        &s.create("default", &gateway("a.example.com")).await,
         &[&format!("{r} created")],
     );
-    assert_contains(
-        "re-apply",
-        &s.apply("default", &gateway("a.example.com")).await,
-        &[&format!("{r} unchanged")],
-    );
-    assert_contains(
-        "modified",
-        &s.apply("default", &gateway("b.example.com")).await,
-        &[&format!("{r} configured")],
-    );
+    let duplicate = s.root.path().join("gateway-duplicate.yaml");
+    std::fs::write(&duplicate, gateway("a.example.com")).unwrap();
+    let (ok, _, out) = s
+        .run("default", &["create", "-f", duplicate.to_str().unwrap()])
+        .await;
+    assert!(!ok && out.contains("AlreadyExists"), "{out}");
     assert_contains(
         "get gateways",
         &s.must("default", &["get", "gateways"]).await,
@@ -559,12 +562,12 @@ async fn workspace_gateway_and_model_crud() {
     assert_contains(
         "get gateway",
         &s.must("default", &["get", "gateway", "gw-crud"]).await,
-        &["b.example.com"],
+        &["a.example.com"],
     );
     assert_contains(
         "describe gateway",
         &s.must("default", &["describe", "gateway", "gw-crud"]).await,
-        &["https: b.example.com"],
+        &["https: a.example.com"],
     );
     s.must("default", &["delete", "gateway", "gw-crud"]).await;
     let (ok, _, out) = s.run("default", &["get", "gateway", "gw-crud"]).await;
@@ -577,29 +580,25 @@ async fn workspace_gateway_and_model_crud() {
     };
     let r = "model.ax.io/model-crud";
     assert_contains(
-        "first apply",
-        &s.apply("default", &model("gemini-2.5-pro")).await,
+        "first create",
+        &s.create("default", &model("gemini-2.5-pro")).await,
         &[&format!("{r} created")],
     );
-    assert_contains(
-        "re-apply",
-        &s.apply("default", &model("gemini-2.5-pro")).await,
-        &[&format!("{r} unchanged")],
-    );
-    assert_contains(
-        "modified",
-        &s.apply("default", &model("gemini-2.5-flash")).await,
-        &[&format!("{r} configured")],
-    );
+    let duplicate = s.root.path().join("model-duplicate.yaml");
+    std::fs::write(&duplicate, model("gemini-2.5-pro")).unwrap();
+    let (ok, _, out) = s
+        .run("default", &["create", "-f", duplicate.to_str().unwrap()])
+        .await;
+    assert!(!ok && out.contains("AlreadyExists"), "{out}");
     assert_contains(
         "get models",
         &s.must("default", &["get", "models"]).await,
-        &["model-crud", "gemini-2.5-flash"],
+        &["model-crud", "gemini-2.5-pro"],
     );
     assert_contains(
         "get model",
         &s.must("default", &["get", "model", "model-crud"]).await,
-        &["gemini-2.5-flash"],
+        &["gemini-2.5-pro"],
     );
     assert_contains(
         "describe model",
@@ -626,8 +625,8 @@ async fn task_lifecycle_and_substrate_sync() {
 
     // A new task is Suspended, backed by an actor of the same name.
     assert_contains(
-        "apply",
-        &s.apply("default", &manifest).await,
+        "create",
+        &s.create("default", &manifest).await,
         &[&format!("task.ax.io/{name} created")],
     );
     let t = s.task("default", name).await;
@@ -652,11 +651,11 @@ async fn task_lifecycle_and_substrate_sync() {
     let path = s.root.path().join("dup.yaml");
     std::fs::write(&path, &manifest).unwrap();
     let (ok, _, out) = s
-        .run("default", &["apply", "-f", path.to_str().unwrap()])
+        .run("default", &["create", "-f", path.to_str().unwrap()])
         .await;
     assert!(!ok);
     assert_contains(
-        "duplicate apply",
+        "duplicate create",
         &out,
         &["already exists and is immutable"],
     );
@@ -732,7 +731,7 @@ async fn metadata_server_and_guest_exec() {
         "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-meta\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    files:\n    - path: hello.txt\n      content: \"hello from workspace\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-meta\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-meta\n    path: {ws}\n  env:\n  - name: CUSTOM_E2E_VAR\n    value: \"custom-val-123\"\n  commands:\n  - sh\n  - -c\n  - \"echo cmd-ran-ok > {ws}/cmd-ran.txt\"\n",
         ws = ws_path.display()
     );
-    s.apply("default", &manifest).await;
+    s.create("default", &manifest).await;
     s.must("default", &["resume", "task", "task-meta"]).await;
 
     // ssh sees spec.env, the metadata URL and workspace files.
@@ -816,7 +815,7 @@ async fn metadata_server_and_guest_exec() {
     assert_eq!(code, 17);
 
     // ssh is rejected without spec.debug.
-    s.apply("default", &task_manifest("default", "task-nodebug", false))
+    s.create("default", &task_manifest("default", "task-nodebug", false))
         .await;
     s.must("default", &["resume", "task", "task-nodebug"]).await;
     let (ok, _, out) = s
@@ -838,7 +837,9 @@ async fn workspace_setup_files_and_git() {
         "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-git\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    git:\n    - name: sample\n      dir: \".\"\n      repo: {repo}\n      ref: v1.0.0\n    files:\n    - path: overlay/config.yaml\n      content: \"mode: git-plus-overlay\"\n    skills:\n      path: {p}/.agents/skills\n    commands:\n    - \"echo setup-cmd-ok > setup-cmd.txt\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-ws\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-git\n    path: {p}\n",
         p = primary.display()
     );
-    s.apply("default", &manifest).await;
+    s.create("default", &manifest).await;
+    let (ok, _, err) = s.run("default", &["delete", "workspace", "ws-git"]).await;
+    assert!(!ok && err.contains("still bound by task"), "{err}");
     s.must("default", &["resume", "task", "task-ws"]).await;
     let out = s
         .ssh(
@@ -865,6 +866,61 @@ async fn workspace_setup_files_and_git() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_actors_are_never_recreated_by_suspend_or_resume() {
+    let s = stack().await;
+    s.create("default", &task_manifest("default", "task-orphan", false))
+        .await;
+    {
+        let mut state = s.substrate.state();
+        assert!(state.actors.remove("default/task-orphan").is_some());
+    }
+    for operation in ["suspend", "resume"] {
+        let (ok, _, err) = s.run("default", &[operation, "task", "task-orphan"]).await;
+        assert!(
+            !ok && err.contains("FailedPrecondition"),
+            "{operation}: {err}"
+        );
+    }
+    let state = s.substrate.state();
+    assert_eq!(state.calls_of("CreateActor"), ["default/task-orphan"]);
+    assert!(!state.actors.contains_key("default/task-orphan"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn promote_copies_the_setup_gateway_and_reuses_the_ready_workspace() {
+    let s = stack().await;
+    s.create("default", concat!(
+        "apiVersion: ax.io/v1alpha1\nkind: Gateway\nmetadata:\n  name: setup-gateway\n",
+        "---\napiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: promote-workspace\n",
+        "spec:\n  profile:\n    image: img\n  setup:\n    gateway:\n      name: setup-gateway\n",
+        "---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: promote-task\n",
+        "spec:\n  workspace:\n    name: promote-workspace\n",
+    )).await;
+    let args = [
+        "promote",
+        "task",
+        "promote-task",
+        "--to-server",
+        &s.server,
+        "--to-atespace",
+        "target",
+        "--no-resume",
+    ];
+    let created = s.must("default", &args).await;
+    assert!(
+        created.contains("gateway.ax.io/setup-gateway created"),
+        "{created}"
+    );
+    let mut args = args.to_vec();
+    args.push("--replace");
+    let reused = s.must("default", &args).await;
+    assert!(
+        reused.contains("workspace.ax.io/promote-workspace unchanged"),
+        "{reused}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn task_suspend_and_resume_persistence() {
     let s = stack().await;
     let ws = s.root.path().join("persist-ws");
@@ -872,7 +928,7 @@ async fn task_suspend_and_resume_persistence() {
         "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-persist\n  atespace: default\nspec:\n  profile:\n    image: img\n  setup:\n    files:\n    - path: seed.txt\n      content: \"initial-seed\"\n---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-persist\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  workspace:\n    name: ws-persist\n    path: {}\n",
         ws.display()
     );
-    s.apply("default", &manifest).await;
+    s.create("default", &manifest).await;
     s.must("default", &["resume", "task", "task-persist"]).await;
     s.ssh(
         "default",
@@ -923,7 +979,8 @@ async fn task_suspend_and_resume_persistence() {
 async fn describe_and_atespace_isolation() {
     let s = stack().await;
     let ns = "team-e2e";
-    s.apply(ns, &task_manifest(ns, "task-describe", true)).await;
+    s.create(ns, &task_manifest(ns, "task-describe", true))
+        .await;
 
     let (ok, _, out) = s.run("default", &["get", "task", "task-describe"]).await;
     assert!(!ok && out.contains("NotFound"), "{out}");
@@ -952,10 +1009,7 @@ async fn describe_and_atespace_isolation() {
     );
 }
 
-/// AX's gateway egress scenario, as far as it goes without an egress
-/// gateway: a task bound to a Gateway gets the Gateway's rules as its
-/// actor's egress policy, and editing or deleting the Gateway does not
-/// change a task that already runs with it.
+/// A task receives its Gateway policy at creation and keeps it across resumes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_egress_policy() {
     let s = stack().await;
@@ -964,7 +1018,7 @@ async fn gateway_egress_policy() {
             "apiVersion: ax.io/v1alpha1\nkind: Gateway\nmetadata:\n  name: gw-egress\n  atespace: default\nspec:\n  egress:\n  - https:\n      hostnames:\n      - {host}\n"
         )
     };
-    s.apply(
+    s.create(
         "default",
         &format!(
             "{}---\napiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-egress\n  atespace: default\nspec:\n  profile:\n    image: img\n  debug: true\n  gateway:\n    name: gw-egress\n",
@@ -972,7 +1026,7 @@ async fn gateway_egress_policy() {
         ),
     )
     .await;
-    s.apply("default", &task_manifest("default", "task-noegress", true))
+    s.create("default", &task_manifest("default", "task-noegress", true))
         .await;
     s.must("default", &["resume", "task", "task-egress"]).await;
     s.must("default", &["resume", "task", "task-noegress"])
@@ -1000,14 +1054,12 @@ async fn gateway_egress_policy() {
         &["git-askpass"],
     );
 
-    s.apply("default", &gateway("other.example.com")).await;
-    for change in ["edited", "deleted"] {
-        if change == "deleted" {
-            s.must("default", &["delete", "gateway", "gw-egress"]).await;
-        }
-        s.must("default", &["suspend", "task", "task-egress"]).await;
-        s.must("default", &["resume", "task", "task-egress"]).await;
-        assert_eq!(hosts("task-egress"), want, "after the gateway was {change}");
-        assert_eq!(state(&s.task("default", "task-egress").await), "Running");
-    }
+    let (ok, _, err) = s.run("default", &["delete", "gateway", "gw-egress"]).await;
+    assert!(!ok && err.contains("still bound by task"), "{err}");
+    s.must("default", &["suspend", "task", "task-egress"]).await;
+    s.must("default", &["resume", "task", "task-egress"]).await;
+    assert_eq!(hosts("task-egress"), want);
+    assert_eq!(state(&s.task("default", "task-egress").await), "Running");
+    s.must("default", &["delete", "task", "task-egress"]).await;
+    s.must("default", &["delete", "gateway", "gw-egress"]).await;
 }

@@ -64,7 +64,7 @@ pub struct ControllerOptions {
 impl Default for ControllerOptions {
     fn default() -> Self {
         Self {
-            workspace_ready_timeout: Duration::from_secs(15),
+            workspace_ready_timeout: Duration::from_secs(300),
             workspace_ready_poll_interval: Duration::from_millis(500),
             router_url: String::new(),
             probe: HttpProbe::default(),
@@ -238,8 +238,8 @@ async fn actor_request(
         .map_err(|e| e.to_string())
 }
 
-/// Posts `body` to `path` on the actor's runner until it accepts, fails for
-/// good, or `ctx` ends.
+/// Posts work until the runner finishes it or the request budget expires.
+#[allow(clippy::too_many_arguments)]
 async fn push_to_runner(
     probe: &HttpProbe,
     router_url: &str,
@@ -248,36 +248,48 @@ async fn push_to_runner(
     path: &str,
     body: &[u8],
     interval: Duration,
+    timeout: Duration,
 ) -> Result<(), String> {
-    let started = std::time::Instant::now();
-    loop {
-        let err = match actor_request(
-            probe,
-            router_url,
-            atespace,
-            actor,
-            http::Method::POST,
-            path,
-            body,
-        )
-        .await
-        {
-            Ok((status, _)) if status.is_success() => return Ok(()),
-            Ok((status, reply)) if status.is_client_error() => {
-                return Err(format!("runner rejected {path}: HTTP {status}: {reply}"));
+    let push = async {
+        loop {
+            let err = match actor_request(
+                probe,
+                router_url,
+                atespace,
+                actor,
+                http::Method::POST,
+                path,
+                body,
+            )
+            .await
+            {
+                // Older runners acknowledge immediately with 202.
+                Ok((http::StatusCode::ACCEPTED, _)) => {
+                    return wait_workspace_ready(
+                        probe, router_url, atespace, actor, interval, timeout,
+                    )
+                    .await;
+                }
+                Ok((status, _)) if status.is_success() => return Ok(()),
+                Ok((http::StatusCode::INTERNAL_SERVER_ERROR, reply)) => {
+                    return Err(format!("workspace setup failed: {reply}"));
+                }
+                Ok((status, reply)) if status.is_client_error() => {
+                    return Err(format!("runner rejected {path}: HTTP {status}: {reply}"));
+                }
+                Ok((status, reply)) => format!("HTTP {status}: {reply}"),
+                Err(e) if e == "router URL is not set" => return Err(e),
+                Err(e) => e,
+            };
+            if interval.is_zero() {
+                return Err(err);
             }
-            Ok((status, reply)) => format!("HTTP {status}: {reply}"),
-            Err(e) if e == "router URL is not set" => return Err(e),
-            Err(e) => e,
-        };
-        if started.elapsed() >= interval && interval.is_zero() {
-            return Err(err);
+            tokio::time::sleep(interval).await;
         }
-        tokio::time::sleep(interval).await;
-        if started.elapsed() > Duration::from_secs(120) {
-            return Err(format!("pushing {path} to {atespace}/{actor}: {err}"));
-        }
-    }
+    };
+    tokio::time::timeout(timeout, push)
+        .await
+        .unwrap_or_else(|_| Err(format!("runner did not finish {path} within {timeout:?}")))
 }
 
 /// Polls the runner's workspace check until it reports ready or failed.
@@ -586,9 +598,19 @@ impl TaskReconciler {
     }
 }
 
+fn existing_actor_error(error: SubstrateError) -> Status {
+    if error.code() == Code::NotFound {
+        Status::failed_precondition(
+            "the task's actor no longer exists on Substrate; delete the task and create it again",
+        )
+    } else {
+        error.to_status()
+    }
+}
+
 #[async_trait]
 impl Reconciler for TaskReconciler {
-    async fn suspend(
+    async fn provision(
         &self,
         task: &mut Task,
         workspace: Option<Workspace>,
@@ -613,19 +635,45 @@ impl Reconciler for TaskReconciler {
         Ok(())
     }
 
+    async fn suspend(
+        &self,
+        task: &mut Task,
+        _workspace: Option<Workspace>,
+        _gateway: Option<Gateway>,
+    ) -> Result<(), Status> {
+        let (atespace, actor) = atespace_and_name(task);
+        self.client
+            .suspend_actor(&atespace, &actor)
+            .await
+            .map_err(existing_actor_error)
+    }
+
     async fn resume(
         &self,
         task: &mut Task,
         workspace: Option<Workspace>,
-        gateway: Option<Gateway>,
+        _gateway: Option<Gateway>,
     ) -> Result<(), Status> {
-        self.ensure_substrate_resources(task, workspace.as_ref())
-            .await?;
-        self.bind_gateway(task, gateway.as_ref()).await?;
         let (atespace, actor) = atespace_and_name(task);
+        let existing = self
+            .client
+            .get_actor(&atespace, &actor)
+            .await
+            .map_err(existing_actor_error)?;
+        if existing
+            .status
+            .as_ref()
+            .is_some_and(|status| status.state == ateapi::ActorState::Crashed as i32)
+        {
+            self.client
+                .revert_actor(&atespace, &actor)
+                .await
+                .map_err(existing_actor_error)?;
+        }
         info!(actor, "resuming actor on Substrate worker");
         let worker = match self.client.resume_actor(&atespace, &actor).await {
             Ok((_, ip)) => ip,
+            Err(e) if e.code() == Code::NotFound => return Err(existing_actor_error(e)),
             Err(e) => {
                 let msg = e.to_string();
                 return Err(fail(
@@ -657,42 +705,26 @@ impl Reconciler for TaskReconciler {
                     RUNNER_TASK_PATH,
                     &body,
                     self.opts.workspace_ready_poll_interval,
+                    self.opts.workspace_ready_timeout,
                 )
                 .await
             }
             Err(e) => Err(e),
         };
         match push {
+            Ok(()) => workspace_ready = true,
             Err(e) if e == "router URL is not set" => {
                 warn!(actor, "cannot push the task to the runner: {e}");
                 not_ready = e;
             }
+            Err(e) if e.starts_with("workspace setup failed") && !already_ready => {
+                setup_failed = true;
+                not_ready = e;
+            }
             Err(e) => {
                 return Err(Status::unavailable(format!(
-                    "runner at {worker} did not accept the task: {e}"
+                    "runner at {worker} did not complete the task push: {e}"
                 )));
-            }
-            Ok(()) => {
-                match wait_workspace_ready(
-                    &self.opts.probe,
-                    &self.opts.router_url,
-                    &atespace,
-                    &actor,
-                    self.opts.workspace_ready_poll_interval,
-                    self.opts.workspace_ready_timeout,
-                )
-                .await
-                {
-                    Ok(()) => workspace_ready = true,
-                    Err(e) if already_ready && e.starts_with("workspace setup failed") => {
-                        return Err(Status::unavailable(e));
-                    }
-                    Err(e) if e.starts_with("workspace setup failed") => {
-                        setup_failed = true;
-                        not_ready = e;
-                    }
-                    Err(e) => not_ready = e,
-                }
             }
         }
 
@@ -817,14 +849,6 @@ impl SetupRunner for HttpSetupRunner {
             actor,
             RUNNER_SETUP_PATH,
             body.as_bytes(),
-            self.poll_interval,
-        )
-        .await?;
-        wait_workspace_ready(
-            &self.probe,
-            &self.router_url,
-            atespace,
-            actor,
             self.poll_interval,
             self.accept_timeout,
         )

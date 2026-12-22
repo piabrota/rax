@@ -14,6 +14,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE INDEX IF NOT EXISTS tasks_saved_at_idx ON tasks (saved_at DESC, atespace, name);
 CREATE INDEX IF NOT EXISTS tasks_atespace_saved_at_idx ON tasks (atespace, saved_at DESC, name);
 
+CREATE INDEX IF NOT EXISTS tasks_workspace_idx
+    ON tasks (atespace, (data #>> '{spec,workspace,name}'), saved_at DESC, name)
+    WHERE (data #>> '{spec,workspace,name}') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_gateway_idx
+    ON tasks (atespace, (data #>> '{spec,gateway,name}'), saved_at DESC, name)
+    WHERE (data #>> '{spec,gateway,name}') IS NOT NULL;
+
 CREATE TABLE IF NOT EXISTS workspaces (
     atespace text        NOT NULL,
     name     text        NOT NULL,
@@ -41,6 +48,30 @@ CREATE TABLE IF NOT EXISTS models (
 );
 CREATE INDEX IF NOT EXISTS models_atespace_saved_at_idx ON models (atespace, saved_at DESC, name);
 
+-- AgentService sessions. data is the Session protojson, state holds optional
+-- opaque agent-private bytes (such as raw model history), and events live in
+-- the append-only session_events table. version increments on every update so
+-- concurrent updates are detected, and last_seq tracks the highest event seq.
+CREATE TABLE IF NOT EXISTS sessions (
+    atespace text        NOT NULL,
+    id       text        NOT NULL,
+    version  bigint      NOT NULL,
+    last_seq bigint      NOT NULL,
+    data     jsonb       NOT NULL,
+    state    bytea,
+    saved_at timestamptz NOT NULL,
+    PRIMARY KEY (atespace, id)
+);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    atespace   text   NOT NULL,
+    session_id text   NOT NULL,
+    seq        bigint NOT NULL,
+    data       jsonb  NOT NULL,
+    PRIMARY KEY (atespace, session_id, seq),
+    FOREIGN KEY (atespace, session_id) REFERENCES sessions (atespace, id) ON DELETE CASCADE
+);
+
 -- Leases backing the distributed Locker. Multiple shared ('S') leases may
 -- coexist for the same key, whereas an exclusive ('X') lease requires no other
 -- active leases for that key. Rows whose expires_at has passed are treated as
@@ -61,8 +92,7 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM pg_index i
-        JOIN pg_class c ON c.oid = i.indrelid
-        WHERE c.relname = 'locks' AND i.indisprimary AND i.indnatts = 1
+        WHERE i.indrelid = 'locks'::regclass AND i.indisprimary AND i.indnatts = 1
     ) THEN
         ALTER TABLE locks DROP CONSTRAINT locks_pkey;
         ALTER TABLE locks ADD PRIMARY KEY (key, token);

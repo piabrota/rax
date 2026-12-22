@@ -168,34 +168,34 @@ mod tests {
                 },
             ),
             (
-                v(&["apply", "-f", "resource.yaml"]),
+                v(&["create", "-f", "resource.yaml"]),
                 GlobalArgs {
-                    cmd: "apply".into(),
+                    cmd: "create".into(),
                     args: v(&["-f", "resource.yaml"]),
                     ..base()
                 },
             ),
             (
-                v(&["apply", "-a", "default"]),
+                v(&["create", "-a", "default"]),
                 GlobalArgs {
-                    cmd: "apply".into(),
+                    cmd: "create".into(),
                     atespace_explicit: true,
                     ..base()
                 },
             ),
             (
-                v(&["apply", "--atespace", "team"]),
+                v(&["create", "--atespace", "team"]),
                 GlobalArgs {
-                    cmd: "apply".into(),
+                    cmd: "create".into(),
                     atespace: "team".into(),
                     atespace_explicit: true,
                     ..base()
                 },
             ),
             (
-                v(&["-a", "team", "apply", "--atespace=default"]),
+                v(&["-a", "team", "create", "--atespace=default"]),
                 GlobalArgs {
-                    cmd: "apply".into(),
+                    cmd: "create".into(),
                     atespace_explicit: true,
                     ..base()
                 },

@@ -70,8 +70,7 @@ struct Args {
     router_url: String,
 
     /// Digest-pinned runner volume image to mount read-only into task
-    /// containers and run the runner from. Empty runs the runner baked into
-    /// the task image.
+    /// containers and run the runner from. Required in Substrate mode.
     #[arg(long, env = "AX_RUNNER_VOLUME_IMAGE", default_value = "")]
     runner_volume_image: String,
 
@@ -130,6 +129,10 @@ async fn main() {
 }
 
 async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::error::Error>> {
+    if args.runner == "substrate" {
+        validate_substrate_options(&args.runner_volume_image, &args.router_url)?;
+    }
+
     // Metrics get their own listener so the probe and API port stays as it is.
     if !args.metrics_addr.is_empty() {
         let listener = tokio::net::TcpListener::bind(listen_addr(&args.metrics_addr))
@@ -223,6 +226,26 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
     opts.actors = Some(Arc::new(SubstrateActors::new(client)));
     opts.workspaces = Some(workspaces);
     serve(&args.addr, AxService::new(store, opts)).await
+}
+
+fn validate_substrate_options(image: &str, router_url: &str) -> Result<(), String> {
+    if !image.rsplit_once("@sha256:").is_some_and(|(name, digest)| {
+        !name.is_empty()
+            && !name.contains(['@', ' '])
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err("--runner-volume-image must be pinned by digest (name@sha256:...)".into());
+    }
+    let url = router_url.parse::<http::Uri>();
+    if !url
+        .is_ok_and(|url| matches!(url.scheme_str(), Some("http" | "https")) && url.host().is_some())
+    {
+        return Err("--router-url must be an HTTP(S) URL".into());
+    }
+    Ok(())
 }
 
 async fn serve(addr: &str, service: AxService) -> Result<(), Box<dyn std::error::Error>> {

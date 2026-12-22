@@ -9,7 +9,9 @@ use rax_api::v1alpha1::{
     self as api, Gateway, ObjectMeta, Task, TaskSpec, TaskStatus, Workspace, WorkspaceStatus,
     ax_server::Ax,
 };
-use rax_store::{DEFAULT_ATESPACE, Locker, MemoryLocker, ResourceStore, Store, StoreError};
+use rax_store::{
+    DEFAULT_ATESPACE, Locker, MemoryLocker, ResourceStore, Store, StoreError, TaskBinding,
+};
 use serde::{Deserialize, Serialize};
 use tonic::{Request, Response, Status};
 
@@ -221,6 +223,27 @@ impl AxService {
         }
 
         let spec = task.spec.clone().unwrap_or_default();
+        // Hold shared locks from lookup through task persistence so a concurrent
+        // delete cannot remove a resource this task is about to bind.
+        let mut bindings = Vec::new();
+        for (kind, resource) in [
+            (
+                "workspace",
+                spec.workspace.as_ref().map(|w| w.name.as_str()),
+            ),
+            ("gateway", spec.gateway.as_ref().map(|g| g.name.as_str())),
+        ] {
+            if let Some(resource) = resource.filter(|name| !name.is_empty()) {
+                bindings.push(
+                    self.locker
+                        .rlock(kind, atespace, resource)
+                        .await
+                        .map_err(|e| {
+                            Status::aborted(format!("locking {kind} {atespace}/{resource}: {e}"))
+                        })?,
+                );
+            }
+        }
         let workspace = self.required_workspace(atespace, &spec).await?;
         // A task without a profile runs its Workspace's; there is no default
         // image to fall back to.
@@ -250,9 +273,7 @@ impl AxService {
         // New tasks start suspended: their actor is created and then
         // checkpointed, and Resume starts the task.
         if let Some(r) = &self.reconciler
-            && let Err(e) = r
-                .suspend(&mut task, workspace.clone(), gateway.clone())
-                .await
+            && let Err(e) = r.provision(&mut task, workspace, gateway).await
         {
             self.delete_failed_create(&task).await;
             return Err(substrate_error("provisioning task on substrate", &e));
@@ -408,10 +429,8 @@ impl AxService {
                 .await
                 .map_err(read_error("task", &name, &atespace))?;
             task.status.get_or_insert_with(Default::default);
-            let ws = self.fetch_workspace(&atespace, &task).await?;
-            let gw = self.fetch_gateway(&atespace, &task).await?;
             if let Some(r) = &self.reconciler {
-                r.suspend(&mut task, ws, gw)
+                r.suspend(&mut task, None, None)
                     .await
                     .map_err(|e| substrate_error("suspending task on substrate", &e))?;
             }
@@ -433,9 +452,8 @@ impl AxService {
                 .map_err(read_error("task", &name, &atespace))?;
             task.status.get_or_insert_with(Default::default);
             let ws = self.fetch_workspace(&atespace, &task).await?;
-            let gw = self.fetch_gateway(&atespace, &task).await?;
             if let Some(r) = &self.reconciler {
-                r.resume(&mut task, ws, gw)
+                r.resume(&mut task, ws, None)
                     .await
                     .map_err(|e| substrate_error("resuming task on substrate", &e))?;
             }
@@ -492,23 +510,6 @@ impl AxService {
         }
     }
 
-    async fn fetch_gateway(&self, atespace: &str, task: &Task) -> Result<Option<Gateway>, Status> {
-        let name = task
-            .spec
-            .as_ref()
-            .and_then(|s| s.gateway.as_ref())
-            .map(|g| g.name.as_str())
-            .unwrap_or("");
-        if name.is_empty() {
-            return Ok(None);
-        }
-        match self.resources.get_gateway(atespace, name).await {
-            Ok(gw) => Ok(Some(gw)),
-            Err(StoreError::NotFound) => Ok(None),
-            Err(e) => Err(Status::internal(format!("getting gateway {name:?}: {e}"))),
-        }
-    }
-
     // --- Workspaces ---
 
     pub async fn get_workspace(&self, req: api::GetWorkspaceRequest) -> Result<Workspace, Status> {
@@ -547,7 +548,7 @@ impl AxService {
             .ok_or_else(|| Status::invalid_argument("workspace required"))?;
         rax_api::validate_workspace(&ws).map_err(|e| Status::invalid_argument(e.to_string()))?;
         ws.status = None;
-        ws.metadata = Some(default_metadata(ws.metadata.take(), None));
+        ws.metadata = Some(default_metadata(ws.metadata.take()));
         let (atespace, name) = {
             let meta = ws.metadata.as_ref().expect("metadata was defaulted");
             (meta.atespace.clone(), meta.name.clone())
@@ -605,7 +606,9 @@ impl AxService {
                 )));
             }
             if phase != WORKSPACE_PREPARING {
-                return Ok((existing.clone(), None));
+                return Err(Status::already_exists(format!(
+                    "workspace {atespace}/{name} already exists"
+                )));
             }
         }
         let setup_gateway = self
@@ -717,6 +720,8 @@ impl AxService {
                 }
                 Err(e) => return Err(Status::internal(format!("getting workspace: {e}"))),
             };
+            self.require_unbound(TaskBinding::Workspace, &atespace, &req.name)
+                .await?;
             let uid = ws
                 .metadata
                 .as_ref()
@@ -735,6 +740,26 @@ impl AxService {
                 .map_err(internal("deleting workspace"))
         })
         .await
+    }
+
+    async fn require_unbound(
+        &self,
+        binding: TaskBinding,
+        atespace: &str,
+        name: &str,
+    ) -> Result<(), Status> {
+        let task = self
+            .tasks
+            .find_bound_task(binding, atespace, name)
+            .await
+            .map_err(internal("checking task bindings"))?;
+        if let Some(task) = task {
+            let kind = binding.field();
+            return Err(Status::failed_precondition(format!(
+                "{kind} {name:?} in atespace {atespace:?} is still bound by task {task:?}"
+            )));
+        }
+        Ok(())
     }
 
     // --- Gateways ---
@@ -766,41 +791,24 @@ impl AxService {
     }
 
     pub async fn create_gateway(&self, req: api::CreateGatewayRequest) -> Result<Gateway, Status> {
-        let gw = req
+        let mut gw = req
             .gateway
             .ok_or_else(|| Status::invalid_argument("gateway required"))?;
-        self.save_gateway(gw, true).await
-    }
-
-    pub async fn update_gateway(&self, req: api::UpdateGatewayRequest) -> Result<Gateway, Status> {
-        let gw = req
-            .gateway
-            .ok_or_else(|| Status::invalid_argument("gateway required"))?;
-        self.save_gateway(gw, false).await
-    }
-
-    async fn save_gateway(&self, mut gw: Gateway, create: bool) -> Result<Gateway, Status> {
         rax_api::validate_gateway(&gw).map_err(|e| Status::invalid_argument(e.to_string()))?;
         let meta = gw.metadata.as_ref();
         let atespace = atespace_or_default(meta.map_or("", |m| m.atespace.as_str()));
         let name = meta.map(|m| m.name.clone()).unwrap_or_default();
         self.locked("gateway", &atespace, &name, async {
-            let existing = match self.resources.get_gateway(&atespace, &name).await {
-                Ok(g) => Some(g),
-                Err(StoreError::NotFound) => None,
-                Err(e) => return Err(Status::internal(format!("getting gateway: {e}"))),
-            };
-            match (create, &existing) {
-                (true, Some(_)) => {
+            match self.resources.get_gateway(&atespace, &name).await {
+                Ok(_) => {
                     return Err(Status::already_exists(format!(
                         "gateway {name:?} already exists in atespace {atespace:?}"
                     )));
                 }
-                (false, None) => return Err(not_found("gateway", &name, &atespace)),
-                _ => {}
+                Err(StoreError::NotFound) => {}
+                Err(e) => return Err(Status::internal(format!("getting gateway: {e}"))),
             }
-            let prev = existing.and_then(|g| g.metadata);
-            gw.metadata = Some(default_metadata(gw.metadata.take(), prev));
+            gw.metadata = Some(default_metadata(gw.metadata.take()));
             self.resources
                 .save_gateway(&mut gw)
                 .await
@@ -820,6 +828,8 @@ impl AxService {
                 }
                 Err(e) => return Err(Status::internal(format!("getting gateway: {e}"))),
             }
+            self.require_unbound(TaskBinding::Gateway, &atespace, &req.name)
+                .await?;
             self.resources
                 .delete_gateway(&atespace, &req.name)
                 .await
@@ -856,7 +866,7 @@ impl AxService {
         })
     }
 
-    pub async fn update_model(&self, req: api::UpdateModelRequest) -> Result<api::Model, Status> {
+    pub async fn create_model(&self, req: api::CreateModelRequest) -> Result<api::Model, Status> {
         let mut model = req
             .model
             .ok_or_else(|| Status::invalid_argument("model required"))?;
@@ -864,21 +874,24 @@ impl AxService {
         let meta = model.metadata.as_ref();
         let atespace = atespace_or_default(meta.map_or("", |m| m.atespace.as_str()));
         let name = meta.map(|m| m.name.clone()).unwrap_or_default();
-        let existing = match self.resources.get_model(&atespace, &name).await {
-            Ok(m) => Some(m),
-            Err(StoreError::NotFound) => None,
-            Err(e) => return Err(Status::internal(format!("getting model: {e}"))),
-        };
-        model.metadata = Some(default_metadata(
-            model.metadata.take(),
-            existing.and_then(|m| m.metadata),
-        ));
-        // A model has no Substrate side effects to serialize.
-        self.resources
-            .save_model(&mut model)
-            .await
-            .map_err(internal("saving model"))?;
-        Ok(model)
+        self.locked("model", &atespace, &name, async {
+            match self.resources.get_model(&atespace, &name).await {
+                Ok(_) => {
+                    return Err(Status::already_exists(format!(
+                        "model {name:?} already exists in atespace {atespace:?}"
+                    )));
+                }
+                Err(StoreError::NotFound) => {}
+                Err(e) => return Err(Status::internal(format!("getting model: {e}"))),
+            }
+            model.metadata = Some(default_metadata(model.metadata.take()));
+            self.resources
+                .save_model(&mut model)
+                .await
+                .map_err(internal("saving model"))?;
+            Ok(model)
+        })
+        .await
     }
 
     pub async fn delete_model(&self, req: api::DeleteModelRequest) -> Result<(), Status> {
@@ -907,32 +920,26 @@ fn new_uid() -> String {
     )
 }
 
-/// Fills in the server-assigned fields of `meta` for a resource whose stored
-/// metadata is `prev`.
-fn default_metadata(mut meta: Option<ObjectMeta>, prev: Option<ObjectMeta>) -> ObjectMeta {
-    let prev = prev.unwrap_or_default();
-    let meta = meta.get_or_insert_with(Default::default);
+/// Assigns metadata when creating a resource.
+fn default_metadata(meta: Option<ObjectMeta>) -> ObjectMeta {
+    let mut meta = meta.unwrap_or_default();
     if meta.atespace.is_empty() {
         meta.atespace = DEFAULT_ATESPACE.into();
     }
-    // metadata.uid and the timestamps are server-assigned: keep the stored
-    // identity on an update and assign fresh values on a create.
-    meta.uid = if prev.uid.is_empty() {
-        new_uid()
-    } else {
-        prev.uid
-    };
-    meta.create_time = prev.create_time.or_else(|| Some(now()));
-    meta.update_time = Some(now());
+    meta.uid = new_uid();
+    meta.create_time = Some(now());
+    meta.update_time = meta.create_time;
     meta.delete_time = None;
-    meta.clone()
+    meta
 }
 
 /// Maps a Substrate error to the status the caller sees: Unavailable when it
 /// is worth retrying, Internal otherwise.
 fn substrate_error(context: &str, e: &Status) -> Status {
     let msg = format!("{context}: {}", e.message());
-    if is_transient(e) {
+    if e.code() == tonic::Code::FailedPrecondition {
+        Status::failed_precondition(msg)
+    } else if is_transient(e) {
         Status::unavailable(msg)
     } else {
         Status::internal(msg)
@@ -1079,18 +1086,6 @@ impl Ax for AxService {
         .await
         .map(Response::new)
     }
-    async fn update_gateway(
-        &self,
-        r: Request<api::UpdateGatewayRequest>,
-    ) -> Result<Response<Gateway>, Status> {
-        rpc(
-            "UpdateGateway",
-            &r,
-            self.update_gateway(r.get_ref().clone()),
-        )
-        .await
-        .map(Response::new)
-    }
     async fn delete_gateway(
         &self,
         r: Request<api::DeleteGatewayRequest>,
@@ -1119,11 +1114,11 @@ impl Ax for AxService {
             .await
             .map(Response::new)
     }
-    async fn update_model(
+    async fn create_model(
         &self,
-        r: Request<api::UpdateModelRequest>,
+        r: Request<api::CreateModelRequest>,
     ) -> Result<Response<api::Model>, Status> {
-        rpc("UpdateModel", &r, self.update_model(r.get_ref().clone()))
+        rpc("CreateModel", &r, self.create_model(r.get_ref().clone()))
             .await
             .map(Response::new)
     }

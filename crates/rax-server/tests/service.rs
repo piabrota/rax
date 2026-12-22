@@ -593,7 +593,7 @@ async fn actor_state_is_live_and_not_stored() {
 }
 
 #[tokio::test]
-async fn update_ignores_client_identity() {
+async fn gateway_creation_rejects_duplicates_and_ignores_client_identity() {
     let store = Arc::new(MemoryStore::new());
     let svc = service(store, Default::default());
     let mut gw = Gateway {
@@ -605,17 +605,18 @@ async fn update_ignores_client_identity() {
         spec: Some(GatewaySpec::default()),
         ..Default::default()
     };
-    svc.create_gateway(api::CreateGatewayRequest {
-        gateway: Some(gw.clone()),
-    })
-    .await
-    .unwrap();
-    gw.metadata.as_mut().unwrap().uid = "another-client-uid".into();
-    gw.spec.as_mut().unwrap().egress = vec![];
     let saved = svc
-        .update_gateway(api::UpdateGatewayRequest { gateway: Some(gw) })
+        .create_gateway(api::CreateGatewayRequest {
+            gateway: Some(gw.clone()),
+        })
         .await
         .unwrap();
+    gw.metadata.as_mut().unwrap().uid = "another-client-uid".into();
+    let duplicate = svc
+        .create_gateway(api::CreateGatewayRequest { gateway: Some(gw) })
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::AlreadyExists);
     let stored = svc
         .get_gateway(api::GetGatewayRequest {
             name: "g".into(),
@@ -643,19 +644,18 @@ async fn workspaces_are_immutable_and_reported() {
         }),
         ..Default::default()
     };
-    let created = svc
-        .create_workspace(api::CreateWorkspaceRequest {
-            workspace: Some(ws.clone()),
-        })
-        .await
-        .unwrap();
+    svc.create_workspace(api::CreateWorkspaceRequest {
+        workspace: Some(ws.clone()),
+    })
+    .await
+    .unwrap();
     let again = svc
         .create_workspace(api::CreateWorkspaceRequest {
             workspace: Some(ws.clone()),
         })
         .await
-        .unwrap();
-    assert_eq!(created, again);
+        .unwrap_err();
+    assert_eq!(again.code(), Code::AlreadyExists);
     let mut different = ws.clone();
     different.spec.as_mut().unwrap().mcp = Some(McpConfig::default());
     let err = svc

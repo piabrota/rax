@@ -56,7 +56,7 @@ fn rand_suffix() -> u64 {
 
 /// Manifest atespace, flags, the atespace the resource lands in, and the
 /// error expected instead.
-type ApplyCase = (
+type CreateCase = (
     &'static str,
     &'static [&'static str],
     Option<&'static str>,
@@ -64,9 +64,9 @@ type ApplyCase = (
 );
 
 #[tokio::test(flavor = "multi_thread")]
-async fn apply_atespace() {
+async fn create_atespace() {
     for kind in ["Task", "Workspace", "Gateway", "Model"] {
-        let cases: [ApplyCase; 6] = [
+        let cases: [CreateCase; 6] = [
             ("", &[], Some("default"), None),
             ("", &["-a", "team-a"], Some("team-a"), None),
             ("team-a", &[], Some("team-a"), None),
@@ -97,7 +97,7 @@ async fn apply_atespace() {
                 manifest.push_str("spec: {}\n");
             }
             let path = write(env.home.path(), &manifest);
-            let mut args = vec!["apply", "-f", &path];
+            let mut args = vec!["create", "-f", &path];
             args.extend_from_slice(flags);
             let ctx = format!("{kind} {flags:?}");
 
@@ -115,23 +115,16 @@ async fn apply_atespace() {
                     "{ctx}: {err}"
                 );
                 let (code, out, err) = rax(&env, &args);
-                if kind == "Task" {
-                    let want = format!(
-                        "code = FailedPrecondition desc = task {}/example already exists and is immutable",
-                        want_ns.unwrap()
-                    );
-                    assert_eq!(code, 1, "{ctx}");
-                    assert!(err.contains(&want), "{ctx}: {err}");
+                let status = if kind == "Task" {
+                    "FailedPrecondition"
                 } else {
-                    assert_eq!(
-                        (code, out),
-                        (
-                            0,
-                            format!("{}.ax.io/example unchanged\n", kind.to_lowercase())
-                        ),
-                        "{ctx}: {err}"
-                    );
-                }
+                    "AlreadyExists"
+                };
+                assert_eq!((code, out.as_str()), (1, ""), "{ctx}");
+                assert!(
+                    err.contains(status) && err.contains("already exists"),
+                    "{ctx}: {err}"
+                );
             }
 
             for ns in ["default", "team-a", "team-b"] {
@@ -160,7 +153,7 @@ async fn apply_atespace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn apply_immutable_and_empty_documents() {
+async fn create_immutable_and_empty_documents() {
     const FIRST: &str =
         "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: first\nspec: {}\n";
     let second = FIRST.replace("name: first", "name: second");
@@ -194,31 +187,31 @@ async fn apply_immutable_and_empty_documents() {
             "missing kind",
             format!("{FIRST}---\n---\n{{}}\n---\n{second}"),
             vec!["first"],
-            Some("applying document 3: missing kind"),
+            Some("creating document 3: missing kind"),
         ),
         (
             "explicit null",
             "null\n".into(),
             vec![],
-            Some("applying document 1: missing kind"),
+            Some("creating document 1: missing kind"),
         ),
         (
             "tagged null",
             "!!null\n".into(),
             vec![],
-            Some("applying document 1: missing kind"),
+            Some("creating document 1: missing kind"),
         ),
         (
             "tagged quoted null",
             "!!null \"\"\n".into(),
             vec![],
-            Some("applying document 1: missing kind"),
+            Some("creating document 1: missing kind"),
         ),
         (
             "empty string",
             "\"\"\n".into(),
             vec![],
-            Some("applying document 1: reading kind"),
+            Some("creating document 1: reading kind"),
         ),
         (
             "invalid YAML",
@@ -230,7 +223,7 @@ async fn apply_immutable_and_empty_documents() {
     for (name, manifest, want_names, want_err) in cases {
         let env = serve(Arc::new(MemoryStore::new())).await;
         let path = write(env.home.path(), &manifest);
-        let (code, out, err) = rax(&env, &["apply", "-f", &path]);
+        let (code, out, err) = rax(&env, &["create", "-f", &path]);
         match want_err {
             Some(want) => {
                 assert_eq!(code, 1, "{name}");
@@ -250,17 +243,17 @@ async fn apply_immutable_and_empty_documents() {
     let env = serve(Arc::new(MemoryStore::new())).await;
     let path = write(env.home.path(), FIRST);
     assert_eq!(
-        rax(&env, &["apply", "-f", &path]).1,
+        rax(&env, &["create", "-f", &path]).1,
         "workspace.ax.io/first created\n"
     );
     let changed = write(
         env.home.path(),
         &FIRST.replace("spec: {}", "spec:\n  mcp:\n    servers: []\n"),
     );
-    let (code, out, err) = rax(&env, &["apply", "-f", &changed]);
+    let (code, out, err) = rax(&env, &["create", "-f", &changed]);
     assert_eq!((code, out.as_str()), (1, ""));
     assert!(err.contains("already exists and is immutable"), "{err}");
-    let (code, _, err) = rax(&env, &["apply"]);
+    let (code, _, err) = rax(&env, &["create"]);
     assert_eq!(code, 1);
     assert!(err.contains("missing required flag: -f <file>"), "{err}");
 }
@@ -408,7 +401,7 @@ spec:
     a: {x: y}
 "#;
     let path = write(env.home.path(), manifest);
-    let (code, out, err) = rax(&env, &["apply", "-f", &path]);
+    let (code, out, err) = rax(&env, &["create", "-f", &path]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(
         out,

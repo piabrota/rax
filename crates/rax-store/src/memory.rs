@@ -8,8 +8,8 @@ use async_trait::async_trait;
 use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
 
 use crate::{
-    ResourceStore, Result, StoreError, TaskStore, all_atespaces, default_atespace, meta_key,
-    page_limit, prepare_gateway, prepare_model, prepare_task, prepare_workspace,
+    ResourceStore, Result, StoreError, TaskBinding, TaskStore, all_atespaces, default_atespace,
+    meta_key, page_limit, prepare_gateway, prepare_model, prepare_task, prepare_workspace,
 };
 
 type Key = (String, String);
@@ -115,6 +115,33 @@ impl TaskStore for MemoryStore {
 
     async fn list_tasks(&self, atespace: &str, limit: i64, offset: i64) -> Result<Vec<Task>> {
         Ok(self.with(|s| s.tasks.list(atespace, page_limit(limit), offset)))
+    }
+
+    async fn find_bound_task(
+        &self,
+        binding: TaskBinding,
+        atespace: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        Ok(self.with(|state| {
+            state
+                .tasks
+                .rows
+                .iter()
+                .filter_map(|((space, task_name), (seq, task))| {
+                    let spec = task.spec.as_ref()?;
+                    let reference = match binding {
+                        TaskBinding::Workspace => &spec.workspace.as_ref()?.name,
+                        TaskBinding::Gateway => &spec.gateway.as_ref()?.name,
+                    };
+                    (space == default_atespace(atespace) && reference == name)
+                        .then_some((seq, task_name))
+                })
+                .max_by(|(a_seq, a_name), (b_seq, b_name)| {
+                    a_seq.cmp(b_seq).then_with(|| b_name.cmp(a_name))
+                })
+                .map(|(_, task_name)| task_name.clone())
+        }))
     }
 
     async fn update_task_status(

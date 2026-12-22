@@ -54,7 +54,7 @@ changes.
 Then use the CLI (`rax` unless `CLI=ax`) against the cluster:
 
 ```sh
-just ax minikube apply -f ../ax/examples/task.yaml
+just ax minikube create -f ../ax/examples/simple.yaml
 just ax minikube get tasks
 just status minikube
 just footprint minikube   # CPU, memory, image sizes and disk in use
@@ -191,10 +191,9 @@ Use `SERVER=ax`, `RUNNER=ax` or `CLI=ax` to tell a RAX bug from a setup problem.
   cluster without them. `ax-server`'s manifest mounts a `podCertificate` and a
   `clusterTrustBundle` projected volume, so the server cannot start without
   them either. Kubernetes 1.34 or newer is needed; v1.37.0 is the default.
-- **A Substrate version AX's kind setup supports.** Substrate v1.0 installs
+- **A Substrate version AX's kind setup supports.** Substrate v1.1 installs
   with `go run ./cmd/ate-setup --kind`, which AX's `hack/setup-e2e-kind.sh`
-  now uses and so does `deploy` (v1.0.0 is the version AX pins at the
-  time of writing); older versions with `hack/install-ate-kind.sh` still
+  uses, as does `deploy`; older versions with `hack/install-ate-kind.sh` still
   work. Either way Go is needed on the host to run the installer.
 - **Docker on the host**, even for MicroK8s: the images are built with it,
   and Substrate's installer checks `docker info` in its kind profile.

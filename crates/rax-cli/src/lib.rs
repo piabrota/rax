@@ -19,7 +19,7 @@ Usage:
   rax [command] [flags]
 
 Available Commands:
-  apply -f <file|URL>      Apply resources (tasks, workspaces, gateways, models) from a file, URL, or stdin
+  create -f <file|URL>     Create resources (tasks, workspaces, gateways, models) from a file, URL, or stdin
   get tasks               List tasks
   get task <name>         Get a specific task
   get workspaces          List workspaces
@@ -116,7 +116,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
 
     let known = [
-        "apply", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
+        "create", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
     ];
     if !known.contains(&opts.cmd.as_str()) {
         eprintln!("unknown command: {}", opts.cmd);
@@ -155,9 +155,9 @@ pub fn run(argv: Vec<String>) -> i32 {
     let atespace = opts.atespace.clone();
     let result = rt.block_on(async {
         match opts.cmd.as_str() {
-            "apply" => {
+            "create" => {
                 let flag = opts.atespace_explicit.then_some(atespace.as_str());
-                commands::run_apply(&server, flag, &opts.args).await
+                commands::run_create(&server, flag, &opts.args).await
             }
             "get" => commands::run_get(&server, &atespace, &opts.args).await,
             "describe" => commands::run_describe(&server, &atespace, &opts.args).await,
