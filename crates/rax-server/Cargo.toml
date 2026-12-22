@@ -34,6 +34,7 @@ serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tonic.workspace = true
 tracing.workspace = true
@@ -48,4 +49,3 @@ prometheus.workspace = true
 [dev-dependencies]
 rax-substrate = { workspace = true, features = ["testing"] }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic", "trace", "metrics", "logs"] }
-tokio-stream.workspace = true

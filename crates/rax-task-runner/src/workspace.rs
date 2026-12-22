@@ -56,6 +56,15 @@ pub async fn setup_workspace(
     target: &str,
     ax_dir: &Path,
 ) -> std::io::Result<SetupResult> {
+    setup_workspace_with_env(ws, target, ax_dir, &[]).await
+}
+
+pub(crate) async fn setup_workspace_with_env(
+    ws: Option<&Workspace>,
+    target: &str,
+    ax_dir: &Path,
+    env: &[(String, String)],
+) -> std::io::Result<SetupResult> {
     let target = if target.is_empty() {
         DEFAULT_WORKSPACE_PATH
     } else {
@@ -105,10 +114,10 @@ pub async fn setup_workspace(
         .and_then(|w| w.spec.as_ref())
         .and_then(|s| s.setup.as_ref())
     {
-        clone_repos(&setup.git, &target, ax_dir, &mut res.cloned_repos).await?;
+        clone_repos(&setup.git, &target, ax_dir, env, &mut res.cloned_repos).await?;
         write_files(&setup.files, &target)?;
         res.skills_mounted = setup_skills(setup.skills.as_ref(), &target)?;
-        run_setup_commands(&setup.commands, &target, &mut res.commands_run).await?;
+        run_setup_commands(&setup.commands, &target, env, &mut res.commands_run).await?;
     }
 
     // A repository cloned into the workspace root moves the marker into its
@@ -144,6 +153,7 @@ async fn clone_repos(
     repos: &[GitRepo],
     target: &Path,
     ax_dir: &Path,
+    env: &[(String, String)],
     cloned: &mut Vec<String>,
 ) -> std::io::Result<()> {
     for repo in repos.iter().filter(|r| !r.repo.is_empty()) {
@@ -164,7 +174,7 @@ async fn clone_repos(
         let mut out = Vec::new();
         let mut result = Err(String::new());
         for attempt in 1..=GIT_RETRIES {
-            (out, result) = fetch_repo(&dest, &repo.repo, git_ref, repo.depth).await;
+            (out, result) = fetch_repo(&dest, &repo.repo, git_ref, repo.depth, env).await;
             match &result {
                 Ok(()) => break,
                 Err(e) if attempt < GIT_RETRIES => {
@@ -236,12 +246,14 @@ async fn fetch_repo(
     url: &str,
     git_ref: &str,
     depth: i32,
+    env: &[(String, String)],
 ) -> (Vec<u8>, Result<(), String>) {
     let mut combined = Vec::new();
     let mut run = async |args: &[&str]| -> Result<(), String> {
         let out = Command::new("git")
             .args(args)
             .current_dir(dir)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .output()
             .await
             .map_err(|e| format!("git {}: {e}", args[0]))?;
@@ -319,6 +331,7 @@ fn setup_skills(skills: Option<&SkillsConfig>, target: &Path) -> std::io::Result
 async fn run_setup_commands(
     commands: &[String],
     target: &Path,
+    env: &[(String, String)],
     ran: &mut usize,
 ) -> std::io::Result<()> {
     for (i, cmd) in commands.iter().enumerate() {
@@ -327,7 +340,7 @@ async fn run_setup_commands(
         }
         tracing::info!(index = i, command = %cmd, dir = %target.display(), "running workspace setup command");
         let (out, result) =
-            run_setup_command_with_timeout(cmd, target, DEFAULT_SETUP_COMMAND_TIMEOUT).await;
+            run_setup_command(cmd, target, DEFAULT_SETUP_COMMAND_TIMEOUT, env).await;
         if let Err(e) = result {
             let tail = &out[out.len().saturating_sub(MAX_COMMAND_OUTPUT_IN_ERROR)..];
             let snippet = String::from_utf8_lossy(tail).replace('\u{FFFD}', "");
@@ -352,9 +365,19 @@ pub async fn run_setup_command_with_timeout(
     dir: &Path,
     timeout: Duration,
 ) -> (Vec<u8>, Result<(), String>) {
+    run_setup_command(cmd, dir, timeout, &[]).await
+}
+
+async fn run_setup_command(
+    cmd: &str,
+    dir: &Path,
+    timeout: Duration,
+    env: &[(String, String)],
+) -> (Vec<u8>, Result<(), String>) {
     let child = Command::new("sh")
         .args(["-c", cmd])
         .current_dir(dir)
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

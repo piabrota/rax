@@ -702,3 +702,43 @@ async fn trace_export() {
         ]
     );
 }
+
+#[test]
+fn installation_commands_offer_help_without_a_cluster() {
+    for (args, marker) in [
+        (&["install", "--help"][..], "--runner-volume-image"),
+        (&["uninstall", "--help"][..], "PostgreSQL"),
+        (&["local", "--help"][..], "start"),
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_rax"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains(marker));
+    }
+}
+
+#[test]
+fn local_status_json_reports_missing_container_engine() {
+    let result = Command::new(env!("CARGO_BIN_EXE_rax"))
+        .args(["local", "status", "-o", "json"])
+        .env("CONTAINER_CLI", "/nonexistent-test-engine")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(status["state"], "NotFound");
+    assert_eq!(status["nodes"], serde_json::json!([]));
+    assert_eq!(status["host"]["runtime"], "");
+    assert!(
+        status["host"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("no running")
+    );
+}

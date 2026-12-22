@@ -905,7 +905,7 @@ impl AxService {
 }
 
 /// A random (version 4) UUID, as metadata.uid holds.
-fn new_uid() -> String {
+pub(crate) fn new_uid() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;

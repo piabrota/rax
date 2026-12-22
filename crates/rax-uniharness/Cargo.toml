@@ -1,0 +1,31 @@
+[package]
+name = "rax-uniharness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+futures-util.workspace = true
+libc.workspace = true
+pbjson-types.workspace = true
+rand.workspace = true
+rax-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls.workspace = true
+tokio-stream.workspace = true
+tonic-health = "0.14"
+
+[dev-dependencies]
+hyper-util.workspace = true
+rcgen.workspace = true
+tower.workspace = true

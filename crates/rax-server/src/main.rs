@@ -8,7 +8,7 @@ use rax_server::controller::{
     ControllerOptions, HttpSetupRunner, SubstrateActors, TaskReconciler, WorkspaceManager,
 };
 use rax_server::pods::{KubeClient, PodOptions, PodRunner};
-use rax_server::{AxService, ServerOptions, router, telemetry};
+use rax_server::{AxService, ServerOptions, telemetry};
 use rax_store::{
     Locker, MemoryLocker, MemoryStore, PostgresOptions, PostgresStore, Store, describe_url,
 };
@@ -74,6 +74,10 @@ struct Args {
     #[arg(long, env = "AX_RUNNER_VOLUME_IMAGE", default_value = "")]
     runner_volume_image: String,
 
+    /// Digest-pinned image running the AgentService session harness.
+    #[arg(long, env = "AX_UNIHARNESS_IMAGE", default_value = "")]
+    uniharness_image: String,
+
     /// Where tasks run: `substrate` (AX's actors on Agent Substrate) or `pod`
     /// (one Kubernetes pod per run, in --pod-namespace, for clusters without
     /// Substrate).
@@ -131,6 +135,12 @@ async fn main() {
 async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::error::Error>> {
     if args.runner == "substrate" {
         validate_substrate_options(&args.runner_volume_image, &args.router_url)?;
+        if !args.uniharness_image.is_empty() {
+            validate_substrate_options(&args.uniharness_image, &args.router_url)
+                .map_err(|e| e.replace("--runner-volume-image", "--uniharness-image"))?;
+        }
+    } else if !args.uniharness_image.is_empty() {
+        return Err("--uniharness-image requires Substrate mode".into());
     }
 
     // Metrics get their own listener so the probe and API port stays as it is.
@@ -184,7 +194,7 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
         ));
         opts.reconciler = Some(runner.clone());
         opts.actors = Some(runner);
-        return serve(&args.addr, AxService::new(store, opts)).await;
+        return serve(&args.addr, rax_server::router(AxService::new(store, opts))).await;
     }
 
     tracing::info!(
@@ -225,7 +235,23 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
     opts.reconciler = Some(Arc::new(reconciler));
     opts.actors = Some(Arc::new(SubstrateActors::new(client)));
     opts.workspaces = Some(workspaces);
-    serve(&args.addr, AxService::new(store, opts)).await
+    let service = AxService::new(store.clone(), opts);
+    let agent = rax_server::agent::AgentService::new(
+        store,
+        locker,
+        service.clone(),
+        args.uniharness_image,
+        &args.router_url,
+    )?;
+    let recovery = agent.clone();
+    tokio::spawn(async move {
+        recovery.recover().await;
+    });
+    serve(
+        &args.addr,
+        rax_server::router_with_agent(service, Some(agent)),
+    )
+    .await
 }
 
 fn validate_substrate_options(image: &str, router_url: &str) -> Result<(), String> {
@@ -248,12 +274,24 @@ fn validate_substrate_options(image: &str, router_url: &str) -> Result<(), Strin
     Ok(())
 }
 
-async fn serve(addr: &str, service: AxService) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(addr: &str, app: axum::Router) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(listen_addr(addr)).await?;
     tracing::info!(addr = %listener.local_addr()?, "starting rax-server");
-    axum::serve(listener, router(service))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    let (stopping, started) = tokio::sync::oneshot::channel();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async {
+        shutdown().await;
+        let _ = stopping.send(());
+    });
+    let mut server = std::pin::pin!(std::future::IntoFuture::into_future(server));
+    tokio::select! {
+        result = &mut server => result?,
+        _ = started => {
+            // Event subscriptions can stay open for the lifetime of a session.
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(5), server).await {
+                result?;
+            }
+        }
+    }
     tracing::info!("shut down rax-server");
     Ok(())
 }

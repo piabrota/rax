@@ -16,7 +16,7 @@ use prost_reflect::{DescriptorPool, Kind, MessageDescriptor};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
-use crate::v1alpha1::{FILE_DESCRIPTOR_SET, Gateway, Model, Task, Workspace};
+use crate::v1alpha1::{Event, FILE_DESCRIPTOR_SET, Gateway, Model, Session, Task, Workspace};
 
 #[derive(Debug, thiserror::Error)]
 pub enum YamlError {
@@ -34,6 +34,14 @@ pub trait Manifest: Serialize + DeserializeOwned {
     /// Rewrites legacy shapes of the generically decoded document in place so
     /// they match the current schema before strict decoding.
     fn normalize(_doc: &mut Map<String, Value>) {}
+}
+
+impl Manifest for Session {
+    const MESSAGE: &'static str = "ax.v1alpha1.Session";
+}
+
+impl Manifest for Event {
+    const MESSAGE: &'static str = "ax.v1alpha1.Event";
 }
 
 impl Manifest for Task {

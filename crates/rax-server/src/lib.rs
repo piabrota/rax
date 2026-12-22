@@ -7,6 +7,7 @@
 //! [`Reconciler`]; both are
 //! implemented on top of the Substrate client.
 
+pub mod agent;
 pub mod axattr;
 pub mod controller;
 mod http;
@@ -20,7 +21,7 @@ use async_trait::async_trait;
 use rax_api::v1alpha1::{Gateway, Task, Workspace};
 use tonic::{Code, Status};
 
-pub use http::router;
+pub use http::{router, router_with_agent};
 pub use service::{AxService, ServerOptions};
 
 /// The state of a task's actor on Agent Substrate.

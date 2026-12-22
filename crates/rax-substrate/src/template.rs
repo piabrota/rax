@@ -189,7 +189,7 @@ pub fn mount_runner_volume(tmpl: &mut ActorTemplate, image: &str) {
         ..Default::default()
     });
     for c in &mut tmpl.containers {
-        c.command = vec![format!("{}/rax-runner", rax_api::RUNNER_MOUNT_PATH)];
+        c.command = vec![format!("{}/ax-runner", rax_api::RUNNER_MOUNT_PATH)];
         c.volume_mounts.push(VolumeMount {
             name: RUNNER_VOLUME_NAME.to_owned(),
             mount_path: rax_api::RUNNER_MOUNT_PATH.to_owned(),
@@ -286,7 +286,7 @@ mod tests {
                 .reference,
             "runner@sha256:abc"
         );
-        assert_eq!(tmpl.containers[0].command, ["/opt/ax/rax-runner"]);
+        assert_eq!(tmpl.containers[0].command, ["/opt/ax/ax-runner"]);
         assert!(
             tmpl.containers[0]
                 .volume_mounts

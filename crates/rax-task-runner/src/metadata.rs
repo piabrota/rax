@@ -187,18 +187,54 @@ impl Server {
                 .route(RUNNER_SETUP_PATH, post(setup_push))
                 .route(RUNNER_TASK_PATH, post(task_push));
         }
+        let agent_addr = std::env::var("AX_AGENT_ADDR").unwrap_or_default();
+        let agent_addr = if agent_addr.is_empty() {
+            "127.0.0.1:7777"
+        } else {
+            &agent_addr
+        };
+        let agent = tonic::transport::Endpoint::from_shared(format!("http://{agent_addr}"))
+            .ok()
+            .filter(|endpoint| {
+                endpoint.uri().host().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })
+            })
+            .map(|endpoint| endpoint.connect_lazy());
         let fallback_shared = shared.clone();
         let probe = probe
-            .fallback(move |req: Request| async move {
-                let grpc = fallback_shared
-                    .guest
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(r, _)| r.clone());
-                match grpc {
-                    Some(grpc) if is_grpc(&req) => grpc.oneshot(req).await.into_response(),
-                    _ => not_found(),
+            .fallback(move |req: Request| {
+                let agent = agent.clone();
+                let fallback_shared = fallback_shared.clone();
+                async move {
+                    if req.uri().path().starts_with("/ax.v1alpha1.AgentService/")
+                        && req.version() == axum::http::Version::HTTP_2
+                        && is_grpc(&req)
+                    {
+                        let Some(agent) = agent.as_ref() else {
+                            return tonic::Status::failed_precondition("invalid AX_AGENT_ADDR")
+                                .into_http::<axum::body::Body>();
+                        };
+                        return match agent.clone().oneshot(req.map(tonic::body::Body::new)).await {
+                            Ok(response) => response.map(axum::body::Body::new),
+                            Err(_) => tonic::Status::unavailable("session harness is unavailable")
+                                .into_http::<axum::body::Body>(),
+                        };
+                    }
+                    let grpc = fallback_shared
+                        .guest
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(r, _)| r.clone());
+                    match grpc {
+                        Some(grpc) if is_grpc(&req) => grpc.oneshot(req).await.into_response(),
+                        _ => not_found(),
+                    }
                 }
             })
             .with_state(shared.clone());

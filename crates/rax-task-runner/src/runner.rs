@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command};
 
 use crate::metadata::{Server, ServerOptions};
-use crate::workspace::{DEFAULT_AX_DIR, setup_workspace};
+use crate::workspace::{DEFAULT_AX_DIR, setup_workspace_with_env};
 
 /// Where the probe and guest server listens by default: the port Agent
 /// Substrate probes for readiness.
@@ -25,6 +25,8 @@ pub const DEFAULT_METADATA_PORT: u16 = 8099;
 /// How long a running command gets to exit after SIGTERM on shutdown before
 /// it is killed.
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
+const TASK_UID: u32 = 1000;
+const TASK_GID: u32 = 1000;
 
 /// The variables through which common tools find their CA certificates.
 pub const CA_BUNDLE_ENV: [&str; 5] = [
@@ -181,9 +183,6 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         .clone()
         .unwrap_or_else(|| PathBuf::from(EGRESS_TRUST_BUNDLE_PATH));
     let askpass = link_git_askpass(&ax_dir);
-    // Set before any work is taken: a workspace can be set up without a task.
-    // SAFETY: the runner sets its own environment before starting any thread.
-    unsafe { std::env::set_var(WORKSPACE_ENV, rax_api::DEFAULT_WORKSPACE_PATH) };
     if cfg.await_push {
         return run_pushed(cfg, port, metadata_port, ca_bundle, shutdown).await;
     }
@@ -209,6 +208,12 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         .and_then(|t| t.spec.clone())
         .unwrap_or_default();
     let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+    let setup_env = task_environment(
+        &TaskSpec::default(),
+        &ca_bundle,
+        askpass.as_deref(),
+        ws_path,
+    );
     let guest_env: HashMap<String, String> = task_env.iter().cloned().collect();
     let server = Server::start(
         port,
@@ -237,6 +242,7 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         &ws_name,
         &metadata_url,
         &task_env,
+        &setup_env,
         false,
         shutdown,
     )
@@ -307,8 +313,17 @@ async fn run_pushed(
             let setup_path = setup_path
                 .to_str()
                 .ok_or("setup workspace path is not UTF-8")?;
-            match setup_workspace(ws.as_ref(), setup_path, &ax_dir).await {
+            let setup_env = task_environment(
+                &TaskSpec::default(),
+                &ca_bundle,
+                askpass.as_deref(),
+                setup_path,
+            );
+            match setup_workspace_with_env(ws.as_ref(), setup_path, &ax_dir, &setup_env).await {
                 Ok(_) => {
+                    if drop {
+                        handoff_workspace(setup_path);
+                    }
                     server.set_workspace_check_ready(true);
                     server.finish_setup_push(Ok(()));
                 }
@@ -346,6 +361,12 @@ async fn run_pushed(
         let ws_path = task_workspace_path(&task);
         let spec = task.spec.clone().unwrap_or_default();
         let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+        let setup_env = task_environment(
+            &TaskSpec::default(),
+            &ca_bundle,
+            askpass.as_deref(),
+            ws_path,
+        );
         server.set_guest_env(&task_env);
         server.update_assignment(Some(task.clone()), push.workspace.clone(), goal);
         let metadata_url = server.metadata_url();
@@ -364,6 +385,7 @@ async fn run_pushed(
                 .unwrap_or_default(),
             &metadata_url,
             &task_env,
+            &setup_env,
             drop,
             &mut shutdown,
         )
@@ -570,6 +592,38 @@ const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
     .union(rustix::fs::OFlags::NOFOLLOW)
     .union(rustix::fs::OFlags::CLOEXEC);
 
+fn handoff_workspace(ws_path: &str) {
+    use rustix::fs::{Mode, open};
+    let result = open(ws_path, DIRECTORY_FLAGS, Mode::empty()).and_then(|dir| handoff_tree(&dir));
+    if let Err(error) = result {
+        tracing::warn!(path = ws_path, %error, "failed to hand workspace ownership to the task user");
+    }
+}
+
+fn handoff_tree(dir: &std::os::fd::OwnedFd) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, chownat, fchown, openat};
+    use rustix::process::{Gid, Uid};
+    let uid = Some(Uid::from_raw(TASK_UID));
+    let gid = Some(Gid::from_raw(TASK_GID));
+    // Resolve every child against an open directory and leave symlink targets
+    // untouched, even if a guest changes an entry during the walk.
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") || entry.file_type() == FileType::Symlink {
+            continue;
+        }
+        match openat(dir, name, DIRECTORY_FLAGS, Mode::empty()) {
+            Ok(child) => handoff_tree(&child)?,
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                chownat(dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fchown(dir, uid, gid)
+}
+
 fn marker_dir(ws_path: &str) -> rustix::io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{Mode, open, openat};
     let workspace = open(ws_path, DIRECTORY_FLAGS, Mode::empty())?;
@@ -661,6 +715,7 @@ async fn supervise(
     ws_name: &str,
     metadata_url: &str,
     task_env: &[(String, String)],
+    setup_env: &[(String, String)],
     drop: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
@@ -670,9 +725,12 @@ async fn supervise(
         .ax_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
-    setup_workspace(workspace, ws_path, &ax_dir)
+    setup_workspace_with_env(workspace, ws_path, &ax_dir, setup_env)
         .await
         .map_err(|e| format!("setting up workspace {ws_name:?}: {e}"))?;
+    if drop {
+        handoff_workspace(ws_path);
+    }
     server.set_workspace_ready(true);
     tracing::info!(path = ws_path, "workspace maiden run setup marked ready");
 
@@ -782,9 +840,19 @@ async fn run_command(
         // started.
         .process_group(0);
     if drop {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(ws_path, std::fs::Permissions::from_mode(0o777));
-        cmd.uid(1000).gid(1000);
+        use rustix::fs::fchown;
+        use rustix::process::{Gid, Uid};
+        // The launcher contract can create .ax after workspace setup.
+        if let Ok(dir) = marker_dir(ws_path)
+            && let Err(error) = fchown(
+                &dir,
+                Some(Uid::from_raw(TASK_UID)),
+                Some(Gid::from_raw(TASK_GID)),
+            )
+        {
+            tracing::warn!(path = ws_path, %error, "failed to hand .ax ownership to the task user");
+        }
+        cmd.uid(TASK_UID).gid(TASK_GID);
     }
     let mut child = cmd
         .spawn()

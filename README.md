@@ -102,7 +102,40 @@ expect it (with an `ax-task-runner` alias for older manifests). Set
 runner volume image that `--runner-volume-image` mounts into task containers,
 so task images need no RAX binaries.
 
+## Agent sessions
+
+Set `AX_UNIHARNESS_IMAGE` to a digest-pinned image built from
+`Dockerfile.uniharness` to enable `ax.v1alpha1.AgentService`. Each session has
+a sandbox Task. The control plane resumes it on input, stores events in
+PostgreSQL, and suspends it between turns. Clients can reconnect to
+`StreamEvents` with the last sequence number they received.
+
+The default Gateways inject provider credentials outside the Task. Create the
+matching Secret in the default atespace namespace with the label
+`ax.io/credential: "true"`, or pass a Gateway when creating a session.
+
+| Harness | Default Secret | Key |
+|---|---|---|
+| Antigravity (`agy`) | `gemini-api-secret` | `GEMINI_API_KEY` |
+| Claude Code (`claude`) | `anthropic-api-secret` | `ANTHROPIC_API_KEY` |
+| Codex (`codex`) | `openai-api-secret` | `OPENAI_API_KEY` |
+
+The harness resumes the provider's saved conversation for each turn. It accepts
+`ASK` and `ACCEPT_EDITS` permission modes. `BYPASS` is disabled.
+
 ## Running on a local cluster
+
+```sh
+rax local start --server-image "$AX_SERVER_IMAGE" --runner-volume-image "$AX_RUNNER_VOLUME_IMAGE"
+rax local status --output json
+rax local stop
+```
+
+`rax local start` creates a Kind cluster with Agent Substrate or resumes a
+stopped cluster. `rax local delete` removes the cluster and its data. For an
+existing Substrate cluster, run `rax install --context CONTEXT` with the runner
+volume configured. `rax uninstall` preserves the PostgreSQL volume and Secret.
+
 
 `just` recipes bring up AX on a single-node minikube or MicroK8s cluster,
 with Agent Substrate, AX's task-runner and `rax-server` all built from
@@ -196,13 +229,11 @@ The changes compared with AX commit `430781a` cover create-only resource
 RPCs and the `rax create` command, bound Workspace and Gateway deletion
 checks, missing-actor handling, synchronous runner pushes, task completion
 markers and PostgreSQL migrations. Scripts using `rax apply` must switch to
-`rax create`. The preview agent service and its session harness still need
-a Rust implementation.
+`rax create`. RAX also implements AgentService and its session harness in Rust.
 
-AX's Kubernetes install helpers (`ax local`, `ax install`/`uninstall`, and
-`ax studio`) are not ported; RAX still deploys with the `hack/local` scripts
-below. The CLI's `ctx` lists and switches contexts and `promote` copies a task
-to another cluster.
+RAX ships native `local`, `install`, and `uninstall` commands alongside
+the existing `hack/local` scripts. The CLI's `ctx` lists and switches contexts,
+and `promote` copies a task to another cluster.
 
 The API, the manifests, the PostgreSQL records, the actor templates, the
 task-runner's ports and endpoints, the guest gRPC services and the CLI's

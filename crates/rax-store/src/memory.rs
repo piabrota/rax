@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
+use rax_api::v1alpha1::{Event, Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
 
 use crate::{
-    ResourceStore, Result, StoreError, TaskBinding, TaskStore, all_atespaces, default_atespace,
-    meta_key, page_limit, prepare_gateway, prepare_model, prepare_task, prepare_workspace,
+    ResourceStore, Result, SessionRecord, SessionStore, StoreError, TaskBinding, TaskStore,
+    all_atespaces, default_atespace, meta_key, page_limit, prepare_gateway, prepare_model,
+    prepare_task, prepare_workspace,
 };
 
 type Key = (String, String);
@@ -65,6 +66,7 @@ impl<T: Clone> Table<T> {
 #[derive(Default)]
 struct State {
     seq: u64,
+    sessions: HashMap<Key, (SessionRecord, Vec<Event>)>,
     tasks: Table<Task>,
     workspaces: Table<Workspace>,
     gateways: Table<Gateway>,
@@ -261,6 +263,68 @@ impl ResourceStore for MemoryStore {
                 Err(StoreError::NotFound)
             }
         })
+    }
+}
+
+#[async_trait]
+impl SessionStore for MemoryStore {
+    async fn create_session(&self, record: &SessionRecord) -> Result<()> {
+        let key = (record.session.atespace.clone(), record.session.id.clone());
+        self.with(|s| match s.sessions.entry(key) {
+            std::collections::hash_map::Entry::Occupied(_) => Err(StoreError::Conflict),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((record.clone(), Vec::new()));
+                Ok(())
+            }
+        })
+    }
+
+    async fn get_session(&self, space: &str, id: &str) -> Result<SessionRecord> {
+        self.with(|s| {
+            s.sessions
+                .get(&(space.into(), id.into()))
+                .map(|(record, _)| record.clone())
+                .ok_or(StoreError::NotFound)
+        })
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.with(|s| s.sessions.keys().cloned().collect()))
+    }
+
+    async fn save_session(
+        &self,
+        record: &mut SessionRecord,
+        mut event: Option<Event>,
+    ) -> Result<()> {
+        let key = (record.session.atespace.clone(), record.session.id.clone());
+        self.with(|s| {
+            let (stored, events) = s.sessions.get_mut(&key).ok_or(StoreError::NotFound)?;
+            if stored.version != record.version {
+                return Err(StoreError::Conflict);
+            }
+            record.append(&mut event)?;
+            *stored = record.clone();
+            events.extend(event);
+            Ok(())
+        })
+    }
+
+    async fn session_events(&self, space: &str, id: &str, since: i64) -> Result<Vec<Event>> {
+        Ok(self.with(|s| {
+            s.sessions
+                .get(&(space.into(), id.into()))
+                .map(|(_, events)| {
+                    let start = events.partition_point(|event| event.seq <= since);
+                    events[start..].iter().take(256).cloned().collect()
+                })
+                .unwrap_or_default()
+        }))
+    }
+
+    async fn delete_session(&self, space: &str, id: &str) -> Result<()> {
+        self.with(|s| s.sessions.remove(&(space.into(), id.into())));
+        Ok(())
     }
 }
 

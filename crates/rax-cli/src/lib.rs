@@ -5,6 +5,7 @@ pub mod args;
 pub mod commands;
 pub mod describe;
 pub mod format;
+mod installer;
 pub mod router_tls;
 pub mod trace;
 pub mod tunnel;
@@ -43,6 +44,9 @@ Available Commands:
   delete model <name>     Delete a model
   ctx, context [name]     List or switch active Kubernetes context
   tunnel <list|stop>      Manage background tunnels to Kubernetes clusters
+  install                 Install or upgrade RAX on Agent Substrate
+  uninstall               Remove RAX while preserving PostgreSQL data
+  local <start|stop|status|delete> Manage a local Kind environment
   version                 Print RAX version
 
 Flags:
@@ -81,6 +85,9 @@ pub fn run(argv: Vec<String>) -> i32 {
         }
         "ctx" | "context" => {
             return commands::run_context(&opts.kube_context, &opts.args).map_or_else(fail, |_| 0);
+        }
+        "install" | "uninstall" | "local" => {
+            return installer::run(&opts).map_or_else(fail, |_| 0);
         }
         "tunnel" => return commands::run_tunnel(&opts.args).map_or_else(fail, |_| 0),
         "promote" => {

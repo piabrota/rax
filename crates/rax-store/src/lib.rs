@@ -11,6 +11,9 @@
 mod lock;
 mod memory;
 mod postgres;
+mod session;
+
+pub use session::{SessionRecord, SessionStore};
 
 use async_trait::async_trait;
 use rax_api::v1alpha1::{Gateway, Model, ObjectMeta, Task, TaskStatus, Workspace, WorkspaceStatus};
@@ -29,6 +32,8 @@ pub const DEFAULT_PAGE_LIMIT: i64 = 50;
 pub enum StoreError {
     #[error("resource not found")]
     NotFound,
+    #[error("resource changed or already exists")]
+    Conflict,
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -124,9 +129,9 @@ pub trait ResourceStore: Send + Sync {
 }
 
 /// A complete store backend.
-pub trait Store: TaskStore + ResourceStore {}
+pub trait Store: TaskStore + ResourceStore + SessionStore {}
 
-impl<T: TaskStore + ResourceStore> Store for T {}
+impl<T: TaskStore + ResourceStore + SessionStore> Store for T {}
 
 pub(crate) fn default_atespace(atespace: &str) -> &str {
     if atespace.is_empty() {
@@ -234,6 +239,50 @@ pub(crate) mod testing {
     }
 
     pub async fn conformance(s: &dyn Store) {
+        let mut session = SessionRecord {
+            session: rax_api::v1alpha1::Session {
+                atespace: "default".into(),
+                id: "store-session".into(),
+                ..Default::default()
+            },
+            version: 1,
+            state: b"cursor".to_vec(),
+        };
+        s.delete_session("default", "store-session").await.unwrap();
+        s.create_session(&session).await.unwrap();
+        assert!(matches!(
+            s.create_session(&session).await,
+            Err(StoreError::Conflict)
+        ));
+        let mut stale = session.clone();
+        let event = rax_api::v1alpha1::Event {
+            seq: 99,
+            ..Default::default()
+        };
+        s.save_session(&mut session, Some(event.clone()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.save_session(&mut stale, Some(event)).await,
+            Err(StoreError::Conflict)
+        ));
+        let events = s
+            .session_events("default", "store-session", 0)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        let fetched = s.get_session("default", "store-session").await.unwrap();
+        assert_eq!(fetched.session.last_seq, 1);
+        assert_eq!(fetched.state, b"cursor");
+        s.delete_session("default", "store-session").await.unwrap();
+        assert!(
+            s.session_events("default", "store-session", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
         // Saving fills in defaults.
         let mut t = task("", "a");
         s.save_task(&mut t).await.unwrap();

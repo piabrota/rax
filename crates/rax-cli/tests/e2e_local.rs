@@ -135,10 +135,18 @@ impl Lifecycle for LocalRunners {
                 let mut cmd = Command::new(bin);
                 cmd.args(["--port", &port.to_string()])
                     .args(["--metadata-port", &metadata_port.to_string()])
-                    .env("AX_TASK_YAML", to_yaml(&task).unwrap())
                     .env("LOG_DIR", actor_dir.join("logs"));
+                // A blank template starts the runner in push mode. Even
+                // an empty task document disables it in the standalone runner.
+                if env.contains_key("AX_TASK_YAML") {
+                    cmd.env("AX_TASK_YAML", to_yaml(&task).unwrap());
+                } else {
+                    cmd.env_remove("AX_TASK_YAML");
+                }
                 if let Some(ws) = &workspace {
                     cmd.env("AX_WORKSPACE_YAML", to_yaml(ws).unwrap());
+                } else {
+                    cmd.env_remove("AX_WORKSPACE_YAML");
                 }
                 Running::External(cmd.spawn().expect("starting the external runner"))
             }

@@ -13,7 +13,9 @@ use async_trait::async_trait;
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use rand::RngCore;
 use rax_api::Manifest;
-use rax_api::v1alpha1::{Gateway, Model, Task, TaskStatus, Workspace, WorkspaceStatus};
+use rax_api::v1alpha1::{
+    Event, Gateway, Model, Session, Task, TaskStatus, Workspace, WorkspaceStatus,
+};
 use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_postgres::types::ToSql;
@@ -21,8 +23,9 @@ use tokio_postgres::{Config, NoTls};
 
 use crate::lock::{LockGuard, Locker, lock_key};
 use crate::{
-    ResourceStore, Result, StoreError, TaskBinding, TaskStore, all_atespaces, default_atespace,
-    meta_key, page_limit, prepare_gateway, prepare_model, prepare_task, prepare_workspace,
+    ResourceStore, Result, SessionRecord, SessionStore, StoreError, TaskBinding, TaskStore,
+    all_atespaces, default_atespace, meta_key, page_limit, prepare_gateway, prepare_model,
+    prepare_task, prepare_workspace,
 };
 
 const MIGRATIONS: &[&str] = &[
@@ -717,6 +720,135 @@ impl PostgresStore {
                 let _ = holder.await;
             })
         }))
+    }
+}
+
+#[async_trait]
+impl SessionStore for PostgresStore {
+    async fn create_session(&self, record: &SessionRecord) -> Result<()> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let session = &record.session;
+        let data = rax_api::to_json(session)
+            .map_err(|e| StoreError::Backend(format!("encoding session: {e}")))?;
+        let created = client
+            .execute(
+                "INSERT INTO sessions (atespace,id,version,last_seq,data,state,saved_at)
+             VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()) ON CONFLICT DO NOTHING",
+                &[
+                    &session.atespace,
+                    &session.id,
+                    &record.version,
+                    &session.last_seq,
+                    &data,
+                    &record.state,
+                ],
+            )
+            .await
+            .map_err(backend("creating session"))?;
+        if created == 0 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    async fn get_session(&self, space: &str, id: &str) -> Result<SessionRecord> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let row = client
+            .query_opt(
+                "SELECT data,version,last_seq,state FROM sessions WHERE atespace=$1 AND id=$2",
+                &[&space, &id],
+            )
+            .await
+            .map_err(backend("getting session"))?
+            .ok_or(StoreError::NotFound)?;
+        let mut session: Session = rax_api::from_json_lenient(row.get(0))
+            .map_err(|e| StoreError::Backend(format!("decoding session: {e}")))?;
+        session.last_seq = row.get(2);
+        Ok(SessionRecord {
+            session,
+            version: row.get(1),
+            state: row.get::<_, Option<Vec<u8>>>(3).unwrap_or_default(),
+        })
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<(String, String)>> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        let rows = client
+            .query("SELECT atespace,id FROM sessions", &[])
+            .await
+            .map_err(backend("listing sessions"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect())
+    }
+
+    async fn save_session(
+        &self,
+        record: &mut SessionRecord,
+        mut event: Option<Event>,
+    ) -> Result<()> {
+        let mut next = record.clone();
+        next.append(&mut event)?;
+        let session = &next.session;
+        let data = rax_api::to_json(session)
+            .map_err(|e| StoreError::Backend(format!("encoding session: {e}")))?;
+        let mut client = self.pool.get().await.map_err(pool_error)?;
+        let error = backend("saving session");
+        let tx = client.transaction().await.map_err(&error)?;
+        let updated = tx.execute(
+            "UPDATE sessions SET version=$3,last_seq=$4,data=$5,state=$6,saved_at=clock_timestamp()
+             WHERE atespace=$1 AND id=$2 AND version=$7",
+            &[&session.atespace, &session.id, &next.version, &session.last_seq, &data, &next.state, &record.version],
+        ).await.map_err(&error)?;
+        if updated == 0 {
+            return Err(StoreError::Conflict);
+        }
+        if let Some(event) = event {
+            let data = rax_api::to_json(&event)
+                .map_err(|e| StoreError::Backend(format!("encoding session event: {e}")))?;
+            tx.execute(
+                "INSERT INTO session_events (atespace,session_id,seq,data) VALUES ($1,$2,$3,$4)",
+                &[&session.atespace, &session.id, &event.seq, &data],
+            )
+            .await
+            .map_err(&error)?;
+        }
+        tx.commit().await.map_err(&error)?;
+        *record = next;
+        Ok(())
+    }
+
+    async fn session_events(&self, space: &str, id: &str, since: i64) -> Result<Vec<Event>> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        client
+            .query(
+                "SELECT data,seq FROM session_events WHERE atespace=$1 AND session_id=$2 AND seq>$3
+             ORDER BY seq LIMIT 256",
+                &[&space, &id, &since],
+            )
+            .await
+            .map_err(backend("listing session events"))?
+            .into_iter()
+            .map(|row| {
+                let mut event: Event = rax_api::from_json_lenient(row.get(0))
+                    .map_err(|e| StoreError::Backend(format!("decoding session event: {e}")))?;
+                event.seq = row.get(1);
+                Ok(event)
+            })
+            .collect()
+    }
+
+    async fn delete_session(&self, space: &str, id: &str) -> Result<()> {
+        let client = self.pool.get().await.map_err(pool_error)?;
+        client
+            .execute(
+                "DELETE FROM sessions WHERE atespace=$1 AND id=$2",
+                &[&space, &id],
+            )
+            .await
+            .map_err(backend("deleting session"))?;
+        Ok(())
     }
 }
 

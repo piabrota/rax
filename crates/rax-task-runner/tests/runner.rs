@@ -4,6 +4,7 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,11 +49,17 @@ async fn get_async(addr: SocketAddr, path: &'static str) -> std::io::Result<(u16
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // The runner binds after this function returns. Pick distinct ports below
+    // Linux's default ephemeral range so HTTP clients don't take one first.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = (std::process::id() % 20_000) * 3343;
+    for _ in 0..20_000 {
+        let port = 10_000 + ((start + NEXT.fetch_add(1, Ordering::Relaxed)) % 20_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free ports for the runner tests");
 }
 
 fn local(port: u16) -> SocketAddr {
@@ -287,6 +294,9 @@ async fn pushes_wait_for_setup_and_replay_the_result() {
 #[tokio::test]
 async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
     let h = Harness::new();
+    let ca_bundle = h.ax_dir.join("ca.pem");
+    std::fs::create_dir_all(&h.ax_dir).unwrap();
+    std::fs::write(&ca_bundle, "fixture CA bundle").unwrap();
     let workspace = Workspace {
         metadata: Some(ObjectMeta {
             name: "ws".into(),
@@ -294,7 +304,9 @@ async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
         }),
         spec: Some(WorkspaceSpec {
             setup: Some(WorkspaceSetup {
-                commands: vec!["touch setup-complete".into()],
+                commands: vec![
+                    "printf '%s\\n' \"$CURL_CA_BUNDLE\" \"$GIT_ASKPASS\" \"$AX_WORKSPACE\" > setup-complete".into(),
+                ],
                 ..Default::default()
             }),
             ..Default::default()
@@ -308,6 +320,7 @@ async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
             port: h.port,
             metadata_port: h.metadata_port,
             ax_dir: Some(h.ax_dir.clone()),
+            ca_bundle: Some(ca_bundle.clone()),
             await_push: true,
             setup_workspace_path: Some(h.ws_path.clone()),
             ..Default::default()
@@ -323,7 +336,15 @@ async fn workspace_setup_push_decodes_the_workspace_and_reports_completion() {
     });
     let (code, body) = request.await.unwrap().unwrap();
     assert_eq!(code, 200, "{body}");
-    assert!(h.ws_path.join("setup-complete").is_file());
+    let report = std::fs::read_to_string(h.ws_path.join("setup-complete")).unwrap();
+    assert_eq!(
+        report.lines().collect::<Vec<_>>(),
+        [
+            ca_bundle.to_str().unwrap(),
+            h.ax_dir.join("git-askpass").to_str().unwrap(),
+            h.ws_path.to_str().unwrap(),
+        ]
+    );
     stop.send(()).unwrap();
     run.await.unwrap().unwrap();
 }
