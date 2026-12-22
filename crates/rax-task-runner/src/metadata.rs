@@ -139,6 +139,12 @@ impl Server {
     ) -> std::io::Result<Self> {
         let probe_addr = probe_lis.local_addr()?;
         let metadata_addr = metadata_lis.local_addr()?;
+        if !metadata_addr.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "metadata listener must be bound to loopback",
+            ));
+        }
         let (pushes, push_rx) = mpsc::channel(2);
 
         let mut guest_cfg = rax_guest::Config {

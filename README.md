@@ -120,8 +120,14 @@ matching Secret in the default atespace namespace with the label
 | Claude Code (`claude`) | `anthropic-api-secret` | `ANTHROPIC_API_KEY` |
 | Codex (`codex`) | `openai-api-secret` | `OPENAI_API_KEY` |
 
-The harness resumes the provider's saved conversation for each turn. It accepts
-`ASK` and `ACCEPT_EDITS` permission modes. `BYPASS` is disabled.
+The harness keeps a healthy provider process warm for up to 10 idle minutes
+when consecutive turns use the same permission mode. Set
+`--agent-idle-timeout` in seconds to change that interval. After a process
+restart, the harness resumes the provider's saved conversation.
+
+`BYPASS` runs without approval prompts within the provider's existing
+sandbox and automatic permissions. Requests that still require approval
+are denied.
 
 ## Running on a local cluster
 

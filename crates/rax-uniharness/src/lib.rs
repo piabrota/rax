@@ -31,6 +31,7 @@ pub struct Harness {
     work_dir: PathBuf,
     store: Option<PathBuf>,
     timeout: Duration,
+    idle_timeout: Duration,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -44,10 +45,17 @@ struct Saved {
     events: VecDeque<Event>,
 }
 
+struct IdleWorker {
+    worker: provider::Worker,
+    reap: tokio::task::AbortHandle,
+    deadline: tokio::time::Instant,
+}
+
 struct LocalSession {
     saved: Saved,
     changed: watch::Sender<i64>,
     cancel: Option<oneshot::Sender<()>>,
+    idle_worker: Option<IdleWorker>,
     permissions: HashMap<String, oneshot::Sender<(PermissionDecision, String)>>,
 }
 
@@ -57,8 +65,43 @@ impl LocalSession {
             changed: watch::channel(saved.session.last_seq).0,
             saved,
             cancel: None,
+            idle_worker: None,
             permissions: HashMap::new(),
         }
+    }
+
+    fn take_worker(&mut self) -> Option<provider::Worker> {
+        self.idle_worker.take().and_then(|idle| {
+            idle.reap.abort();
+            (tokio::time::Instant::now() < idle.deadline).then_some(idle.worker)
+        })
+    }
+
+    fn park_worker(
+        &mut self,
+        session: &SharedSession,
+        worker: provider::Worker,
+        timeout: Duration,
+    ) {
+        let session = Arc::downgrade(session);
+        let idle_seq = self.saved.session.last_seq;
+        let sleep = tokio::time::sleep(timeout);
+        let deadline = sleep.deadline();
+        let reap = tokio::spawn(async move {
+            sleep.await;
+            if let Some(session) = session.upgrade() {
+                let mut state = session.lock().unwrap();
+                if state.saved.session.last_seq == idle_seq {
+                    state.idle_worker.take();
+                }
+            }
+        })
+        .abort_handle();
+        self.idle_worker = Some(IdleWorker {
+            worker,
+            reap,
+            deadline,
+        });
     }
 
     fn publish(&mut self, event: Type) {
@@ -91,6 +134,14 @@ impl LocalSession {
             error,
             usage,
         }));
+    }
+}
+
+impl Drop for LocalSession {
+    fn drop(&mut self) {
+        if let Some(idle) = &self.idle_worker {
+            idle.reap.abort();
+        }
     }
 }
 
@@ -258,7 +309,13 @@ impl Harness {
             work_dir,
             store,
             timeout,
+            idle_timeout: Duration::from_secs(600),
         })
+    }
+
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
     }
 
     fn session(&self, space: &str, id: &str) -> Result<SharedSession, Status> {
@@ -314,7 +371,7 @@ impl Harness {
         &self,
         session: SharedSession,
         input: Option<InputEvent>,
-        mode: PermissionMode,
+        mode: Option<PermissionMode>,
     ) -> Result<(Session, oneshot::Receiver<CompactionResponse>), Status> {
         let mut state = session.lock().unwrap();
         if state.saved.session.state() != SessionState::Idle {
@@ -326,6 +383,15 @@ impl Harness {
                 "session has no conversation to compact",
             ));
         }
+        let mut worker = state.take_worker();
+        let mode = mode
+            .or_else(|| {
+                worker.as_mut().and_then(|worker| {
+                    let mode = worker.mode();
+                    worker.reusable(mode).then_some(mode)
+                })
+            })
+            .unwrap_or(PermissionMode::Ask);
         let (cancel, canceled) = oneshot::channel();
         state.cancel = Some(cancel);
         let started = now();
@@ -354,14 +420,25 @@ impl Harness {
             let cx = TurnContext {
                 harness: &harness,
                 session: &session,
+                mode,
+            };
+            let run = async {
+                if !worker.as_mut().is_some_and(|worker| worker.reusable(mode)) {
+                    drop(worker.take());
+                    worker = Some(provider::Worker::start(&turn)?);
+                }
+                worker.as_mut().unwrap().run(&turn, &cx).await
             };
             let outcome = tokio::select! {
                 biased;
                 _ = canceled => Err("turn canceled".into()),
-                run = tokio::time::timeout(harness.timeout, provider::run(turn, &cx)) => {
+                run = tokio::time::timeout(harness.timeout, run) => {
                     run.unwrap_or_else(|_| Err("turn timed out".into()))
                 }
             };
+            if outcome.is_err() {
+                drop(worker.take());
+            }
             let (error, usage) = match outcome {
                 Ok(usage) => (String::new(), usage),
                 Err(error) => (error.to_string(), None),
@@ -387,6 +464,12 @@ impl Harness {
                 }
                 state.state(SessionState::Idle, compaction, error.clone(), usage);
                 harness.persist(&state);
+                if !harness.idle_timeout.is_zero()
+                    && let Some(mut worker) = worker.take()
+                    && worker.reusable(mode)
+                {
+                    state.park_worker(&session, worker, harness.idle_timeout);
+                }
                 SessionState::Idle
             };
             let _ = done.send(CompactionResponse {
@@ -404,6 +487,7 @@ impl Harness {
 struct TurnContext<'a> {
     harness: &'a Harness,
     session: &'a SharedSession,
+    mode: PermissionMode,
 }
 
 impl TurnContext<'_> {
@@ -449,6 +533,14 @@ impl TurnContext<'_> {
         title: &str,
         input: &serde_json::Value,
     ) -> (PermissionDecision, String) {
+        // A request raised even in no-prompt mode falls outside the
+        // provider's automatic permissions. Never approve an escalation.
+        if self.mode == PermissionMode::Bypass {
+            return (
+                PermissionDecision::Deny,
+                "provider policy requires explicit approval".into(),
+            );
+        }
         let (send, recv) = oneshot::channel();
         let id = new_id();
         {
@@ -556,13 +648,10 @@ impl AgentService for Harness {
         }
         let mode = match PermissionMode::try_from(req.permission_mode) {
             Ok(PermissionMode::Unspecified | PermissionMode::Ask) => PermissionMode::Ask,
-            Ok(PermissionMode::AcceptEdits) => PermissionMode::AcceptEdits,
-            Ok(PermissionMode::Bypass) => {
-                return Err(Status::permission_denied("bypass mode is disabled"));
-            }
+            Ok(mode @ (PermissionMode::AcceptEdits | PermissionMode::Bypass)) => mode,
             Err(_) => return Err(Status::invalid_argument("unknown permission mode")),
         };
-        let (session, _) = self.start(session, Some(input), mode)?;
+        let (session, _) = self.start(session, Some(input), Some(mode))?;
         Ok(Response::new(session))
     }
 
@@ -688,7 +777,7 @@ impl AgentService for Harness {
     ) -> Result<Response<CompactionResponse>, Status> {
         let req = req.into_inner();
         let session = self.session(&req.atespace, &req.session_id)?;
-        let (_, result) = self.start(session, None, PermissionMode::Ask)?;
+        let (_, result) = self.start(session, None, None)?;
         result
             .await
             .map(Response::new)
@@ -720,6 +809,7 @@ impl AgentService for Harness {
             tracing::warn!(%error, "could not remove session event journal");
         }
         sessions.remove(&req.session_id);
+        drop(state.take_worker());
         if let Some(cancel) = state.cancel.take() {
             let _ = cancel.send(());
         }

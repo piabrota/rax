@@ -128,10 +128,9 @@ impl Lifecycle for LocalRunners {
             });
         }
         let ax_dir = actor_dir.join("ax");
-        let (port, metadata_port) = (free_port(), free_port());
-
-        let running = match &self.external {
+        let (running, port) = match &self.external {
             Some(bin) => {
+                let (port, metadata_port) = (free_port(), free_port());
                 let mut cmd = Command::new(bin);
                 cmd.args(["--port", &port.to_string()])
                     .args(["--metadata-port", &metadata_port.to_string()])
@@ -148,14 +147,25 @@ impl Lifecycle for LocalRunners {
                 } else {
                     cmd.env_remove("AX_WORKSPACE_YAML");
                 }
-                Running::External(cmd.spawn().expect("starting the external runner"))
+                (
+                    Running::External(cmd.spawn().expect("starting the external runner")),
+                    port,
+                )
             }
             None => {
                 let (stop, stopped) = oneshot::channel();
+                let bind = || {
+                    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    listener.set_nonblocking(true).unwrap();
+                    tokio::net::TcpListener::from_std(listener).unwrap()
+                };
+                let (probe, metadata) = {
+                    let _runtime = self.rt.enter();
+                    (bind(), bind())
+                };
+                let port = probe.local_addr().unwrap().port();
                 let ws_dir = actor_dir.join("workspace");
                 let cfg = rax_task_runner::runner::Config {
-                    port,
-                    metadata_port,
                     ax_dir: Some(ax_dir),
                     await_push: true,
                     setup_workspace_path: Some(ws_dir.clone()),
@@ -182,10 +192,15 @@ impl Lifecycle for LocalRunners {
                     })),
                     ..Default::default()
                 };
-                self.rt.spawn(rax_task_runner::runner::run(cfg, async {
-                    let _ = stopped.await;
-                }));
-                Running::InProcess(Some(stop))
+                self.rt.spawn(rax_task_runner::runner::run_on_listeners(
+                    cfg,
+                    probe,
+                    metadata,
+                    async {
+                        let _ = stopped.await;
+                    },
+                ));
+                (Running::InProcess(Some(stop)), port)
             }
         };
         let addr = format!("127.0.0.1:{port}");

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{ChildStdin, ChildStdout, Command},
+    process::{Child, ChildStdin, ChildStdout, Command},
 };
 
 use super::*;
@@ -42,92 +42,158 @@ pub(super) struct Turn {
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 type RunResult = Result<Option<Usage>, Failure>;
 
-pub(super) async fn run(turn: Turn, cx: &TurnContext<'_>) -> RunResult {
-    let mut cmd = match turn.agent {
-        Agent::Agy => {
-            let mut cmd = Command::new("agy");
-            cmd.arg("acp");
-            cmd
-        }
-        Agent::Claude => {
-            let mut cmd = Command::new("claude");
-            cmd.args([
-                "-p",
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                "--input-format",
-                "stream-json",
-                "--thinking-display",
-                "summarized",
-                "--permission-prompt-tool",
-                "stdio",
-            ]);
-            let mode = if turn.mode == PermissionMode::AcceptEdits {
-                "acceptEdits"
-            } else {
-                "default"
-            };
-            cmd.args(["--permission-mode", mode]);
-            if !turn.native_id.is_empty() {
-                cmd.args(["--resume", &turn.native_id]);
-            }
-            if !turn.model.is_empty() {
-                cmd.args(["--model", &turn.model]);
-            }
-            cmd
-        }
-        Agent::Codex => {
-            let mut cmd = Command::new("codex");
-            cmd.arg("app-server");
-            cmd
-        }
-    };
-    cmd.current_dir(&turn.work_dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        // Provider diagnostics may contain credentials. Keep provider stderr off the RPC.
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
+pub(super) struct Worker {
     #[cfg(unix)]
-    cmd.process_group(0);
-    let mut child = cmd.spawn()?;
-    #[cfg(unix)]
-    let mut group = ProcessGroup(Some(child.id().expect("running process has a PID") as i32));
-    let mut wire = Wire {
-        input: child.stdin.take().expect("piped stdin"),
-        output: BufReader::new(child.stdout.take().expect("piped stdout")),
-        next_id: 0,
-        jsonrpc: matches!(turn.agent, Agent::Agy),
-    };
-    let result = match turn.agent {
-        Agent::Agy => acp(&mut wire, &turn, cx).await,
-        Agent::Claude => claude(&mut wire, &turn, cx).await,
-        Agent::Codex => codex(&mut wire, &turn, cx).await,
-    };
-    // EOF gives the provider a chance to flush its native conversation files.
-    drop(wire.input);
-    if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_millis(250), child.wait()).await {
+    group: ProcessGroup,
+    child: Option<Child>,
+    wire: Wire,
+    mode: PermissionMode,
+    native_id: Option<String>,
+}
+
+impl Worker {
+    pub(super) fn start(turn: &Turn) -> Result<Self, Failure> {
+        let mut cmd = match turn.agent {
+            Agent::Agy => {
+                let mut cmd = Command::new("agy");
+                cmd.arg("acp");
+                cmd
+            }
+            Agent::Claude => {
+                let mut cmd = Command::new("claude");
+                cmd.args([
+                    "-p",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--input-format",
+                    "stream-json",
+                    "--thinking-display",
+                    "summarized",
+                    "--permission-prompt-tool",
+                    "stdio",
+                ]);
+                let mode = if matches!(
+                    turn.mode,
+                    PermissionMode::AcceptEdits | PermissionMode::Bypass
+                ) {
+                    "acceptEdits"
+                } else {
+                    "default"
+                };
+                cmd.args(["--permission-mode", mode]);
+                if !turn.native_id.is_empty() {
+                    cmd.args(["--resume", &turn.native_id]);
+                }
+                if !turn.model.is_empty() {
+                    cmd.args(["--model", &turn.model]);
+                }
+                cmd
+            }
+            Agent::Codex => {
+                let mut cmd = Command::new("codex");
+                cmd.arg("app-server");
+                cmd
+            }
+        };
+        cmd.current_dir(&turn.work_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            // Provider diagnostics may contain credentials. Keep provider stderr off the RPC.
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
         #[cfg(unix)]
-        {
-            group.0 = None;
+        cmd.process_group(0);
+        let mut child = cmd.spawn()?;
+        #[cfg(unix)]
+        let group = ProcessGroup(Some(child.id().expect("running process has a PID") as i32));
+        let wire = Wire {
+            input: child.stdin.take().expect("piped stdin"),
+            output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            next_id: 0,
+            jsonrpc: matches!(turn.agent, Agent::Agy),
+        };
+        Ok(Self {
+            #[cfg(unix)]
+            group,
+            child: Some(child),
+            wire,
+            mode: turn.mode,
+            native_id: None,
+        })
+    }
+
+    pub(super) fn mode(&self) -> PermissionMode {
+        self.mode
+    }
+
+    pub(super) fn reusable(&mut self, mode: PermissionMode) -> bool {
+        match self.child.as_mut().expect("worker owns child").try_wait() {
+            Ok(None) => self.mode == mode,
+            Ok(Some(_)) => {
+                #[cfg(unix)]
+                {
+                    self.group.0 = None;
+                }
+                false
+            }
+            Err(_) => false,
         }
     }
-    result
+
+    pub(super) async fn run(&mut self, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
+        let wire = &mut self.wire;
+        match turn.agent {
+            Agent::Agy => {
+                if self.native_id.is_none() {
+                    self.native_id = Some(open_acp(wire, turn, cx).await?);
+                }
+                acp(wire, self.native_id.as_deref().unwrap(), turn, cx).await
+            }
+            Agent::Claude => claude(wire, turn, cx).await,
+            Agent::Codex => {
+                if self.native_id.is_none() {
+                    self.native_id = Some(open_codex(wire, turn, cx).await?);
+                }
+                codex(wire, self.native_id.as_deref().unwrap(), turn, cx).await
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        self.group.stop();
+        let mut child = self.child.take().expect("worker owns child");
+        let _ = child.start_kill();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
+    }
 }
 
 #[cfg(unix)]
 struct ProcessGroup(Option<i32>);
 
 #[cfg(unix)]
-impl Drop for ProcessGroup {
-    fn drop(&mut self) {
+impl ProcessGroup {
+    fn stop(&mut self) {
         // The process is started in its own group. Kill descendants on cancellation as well.
-        if let Some(pid) = self.0 {
+        if let Some(pid) = self.0.take() {
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -354,7 +420,7 @@ async fn claude(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult
     }
 }
 
-async fn acp(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
+async fn open_acp(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> Result<String, Failure> {
     let init = wire.initialization("initialize", json!({
         "protocolVersion":1, "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}
     })).await?;
@@ -388,7 +454,10 @@ async fn acp(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
         turn.native_id.clone()
     };
     cx.native_id(&id);
-    let accepts_edits = turn.mode == PermissionMode::AcceptEdits;
+    let accepts_edits = matches!(
+        turn.mode,
+        PermissionMode::AcceptEdits | PermissionMode::Bypass
+    );
     if accepts_edits {
         cx.acp_accept_edits(true)?;
     }
@@ -413,6 +482,10 @@ async fn acp(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
         )
         .await?;
     }
+    Ok(id)
+}
+
+async fn acp(wire: &mut Wire, id: &str, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
     let prompt = turn.prompt.as_deref().unwrap_or("/compact");
     let call = wire
         .request(
@@ -512,14 +585,17 @@ fn codex_tool(item: &Value) -> Option<(String, String)> {
     Some((tool, detail))
 }
 
-async fn codex(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
+async fn open_codex(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> Result<String, Failure> {
     wire.initialization("initialize", json!({
         "clientInfo":{"name":"rax-uniharness","title":"RAX Session Harness","version":env!("CARGO_PKG_VERSION")}
     })).await?;
     wire.send(json!({"method":"initialized"})).await?;
     let mut params =
         json!({"cwd":turn.work_dir,"approvalPolicy":"on-request","sandbox":"workspace-write"});
-    if turn.mode == PermissionMode::AcceptEdits {
+    if matches!(
+        turn.mode,
+        PermissionMode::AcceptEdits | PermissionMode::Bypass
+    ) {
         params["approvalPolicy"] = json!("never");
     }
     if !turn.model.is_empty() {
@@ -537,6 +613,10 @@ async fn codex(wire: &mut Wire, turn: &Turn, cx: &TurnContext<'_>) -> RunResult 
         .filter(|s| !s.is_empty())
         .ok_or("provider returned no thread ID")?;
     cx.native_id(id);
+    Ok(id.to_owned())
+}
+
+async fn codex(wire: &mut Wire, id: &str, turn: &Turn, cx: &TurnContext<'_>) -> RunResult {
     let call = match &turn.prompt {
         Some(prompt) => {
             wire.request(

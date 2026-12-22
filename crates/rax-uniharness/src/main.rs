@@ -21,6 +21,9 @@ struct Args {
     /// Maximum seconds per input or compaction.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
     run_timeout: u64,
+    /// Seconds to keep a provider process warm after a turn. Zero disables reuse.
+    #[arg(long, default_value_t = 600)]
+    agent_idle_timeout: u64,
     /// PEM certificate and any intermediates to serve over gRPC.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -65,7 +68,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.workdir,
         config_dir.map(|dir| dir.join("sessions")),
         Duration::from_secs(args.run_timeout),
-    )?;
+    )?
+    .with_idle_timeout(Duration::from_secs(args.agent_idle_timeout));
     let acceptor = match (&args.tls_cert, &args.tls_key) {
         (Some(cert), Some(key)) => Some(tls::acceptor(cert, key)?),
         _ => None,
