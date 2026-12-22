@@ -31,7 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         substrate.join("api/ateapi/v1/ateapi.proto").display()
     );
 
-    let fds = protox::compile([&proto], [&root, &substrate])?;
+    let fds = protox::compile(
+        [&proto, &dir.join("agent_service.proto")],
+        [&root, &substrate],
+    )?;
     let out = PathBuf::from(env::var("OUT_DIR")?);
     let descriptor_path = out.join("ax_descriptor.bin");
     std::fs::write(&descriptor_path, prost::Message::encode_to_vec(&fds))?;

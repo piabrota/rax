@@ -432,7 +432,7 @@ resolve_substrate_release() {
 }
 
 # render substitutes only the AX_* variables in one of AX's E2E manifests.
-MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE)
+MANIFEST_VARS=(AX_SYSTEM_NAMESPACE AX_WORKER_REPLICAS AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE AX_UNIHARNESS_IMAGE)
 render() {
   local manifest="${AX_DIR}/test/e2e/manifests/$1" sed_args=() var
   for var in "${MANIFEST_VARS[@]}"; do
@@ -592,9 +592,9 @@ build_images() {
       CGO_ENABLED=0 go build -o "${AX_BIN}" ./cmd/ax
     fi
     if [[ "${RUNNER}" == "ax" ]]; then
-      CGO_ENABLED=0 GOOS=linux GOARCH="${NODE_ARCH}" go build -o "bin/linux_${NODE_ARCH}/ax-task-runner" ./cmd/ax-task-runner
+      CGO_ENABLED=0 GOOS=linux GOARCH="${NODE_ARCH}" go build -o "bin/linux_${NODE_ARCH}/ax-runner" ./cmd/ax-runner
     fi
-    if [[ "${SERVER}" == "ax" ]]; then
+    if [[ "${SERVER}" == "ax" || -f test/e2e/Dockerfile.runner.e2e ]]; then
       CGO_ENABLED=0 GOOS=linux GOARCH="${NODE_ARCH}" go build -o "bin/linux_${NODE_ARCH}/ax-server" ./cmd/ax-server
     fi
   )
@@ -604,26 +604,18 @@ build_images() {
   fi
 
   log "Building and pushing images to ${REGISTRY_ADDR}..."
-  # The E2E task-runner image is the runner image plus a sample git repo, so
-  # AX's end-to-end suite can run against this cluster too.
-  case "${RUNNER}" in
-    rax)
-      docker build -q --platform "linux/${NODE_ARCH}" -t "${REGISTRY_ADDR}/ax-task-runner:base" \
-        -f "${REPO_ROOT}/Dockerfile.task-runner" "${REPO_ROOT}" > /dev/null
-      ;;
-    ax)
-      docker build -q --platform "linux/${NODE_ARCH}" -t "${REGISTRY_ADDR}/ax-task-runner:base" \
-        --build-arg TARGETARCH="${NODE_ARCH}" -f "${AX_DIR}/Dockerfile.task-runner" "${AX_DIR}" > /dev/null
-      ;;
-  esac
+  # The E2E task image provides tools and the sample repo. The runner
+  # binary comes from the image volume.
   AX_DEFAULT_TASK_IMAGE="$(push "${REGISTRY_ADDR}/ax-task-runner:local" "${AX_DIR}" \
-    --build-arg BASE_IMAGE="${REGISTRY_ADDR}/ax-task-runner:base" -f "${AX_DIR}/test/e2e/Dockerfile.task-runner.e2e")"
+    --build-arg TARGETARCH="${NODE_ARCH}" -f "${AX_DIR}/test/e2e/Dockerfile.runner.e2e")"
+  AX_UNIHARNESS_IMAGE=""
   case "${RUNNER}" in
     rax)
       AX_RUNNER_VOLUME_IMAGE="$(push "${REGISTRY_ADDR}/rax-runner-volume:local" "${REPO_ROOT}" -f "${REPO_ROOT}/Dockerfile.runner-volume")"
       ;;
     ax)
-      AX_RUNNER_VOLUME_IMAGE=""
+      AX_RUNNER_VOLUME_IMAGE="$(push "${REGISTRY_ADDR}/ax-runner-volume:local" "${AX_DIR}" \
+        --build-arg TARGETARCH="${NODE_ARCH}" -f "${AX_DIR}/Dockerfile.runner-volume")"
       ;;
   esac
   case "${SERVER}" in
@@ -635,7 +627,7 @@ build_images() {
         --build-arg TARGETARCH="${NODE_ARCH}" -f "${AX_DIR}/Dockerfile.server")"
       ;;
   esac
-  export AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE
+  export AX_SERVER_IMAGE AX_DEFAULT_TASK_IMAGE AX_RUNNER_VOLUME_IMAGE AX_UNIHARNESS_IMAGE
   printf '  AX_SERVER_IMAGE=%s\n  AX_DEFAULT_TASK_IMAGE=%s\n  AX_RUNNER_VOLUME_IMAGE=%s\n' \
     "${AX_SERVER_IMAGE}" "${AX_DEFAULT_TASK_IMAGE}" "${AX_RUNNER_VOLUME_IMAGE}" >&2
 }
@@ -707,7 +699,7 @@ deploy() {
   write_env
   log "AX is running on ${DISTRO} with ${SERVER}-server and the ${RUNNER} task-runner. Try:"
   cat >&2 << EOF
-  just ax ${DISTRO} apply -f ${AX_DIR}/examples/task.yaml
+  just ax ${DISTRO} create -f ${AX_DIR}/examples/simple.yaml
   just ax ${DISTRO} get tasks
   just status ${DISTRO}
   source ${ENV_FILE}   # to use kubectl and \$AX_BIN directly

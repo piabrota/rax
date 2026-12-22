@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use pbjson_types::Timestamp;
 use rax_api::v1alpha1::{Condition, Task, TaskState, TaskStatus};
 use rax_api::{condition, reason};
-use rax_store::{Result, TaskStore};
+use rax_store::{Result, TaskBinding, TaskStore};
 use tonic::Status;
 
 use crate::{Actor, ActorState, Actors, Reconciler};
@@ -103,6 +103,15 @@ impl Tasks {
     /// Returns a task as stored, without its Substrate-owned status.
     pub async fn get_stored(&self, atespace: &str, name: &str) -> Result<Task> {
         self.store.get_task(atespace, name).await
+    }
+
+    pub async fn find_bound_task(
+        &self,
+        binding: TaskBinding,
+        atespace: &str,
+        name: &str,
+    ) -> Result<Option<String>> {
+        self.store.find_bound_task(binding, atespace, name).await
     }
 
     /// Removes a task's actor and templates from Substrate, then its record

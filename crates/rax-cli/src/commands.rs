@@ -183,10 +183,14 @@ pub fn split_documents(data: &str) -> Vec<Option<String>> {
     docs
 }
 
-/// Applies the resources in a manifest. `atespace` is the `--atespace` flag
+/// Creates the resources in a manifest. `atespace` is the `--atespace` flag
 /// when it was given: it fills in missing atespaces and must match the ones
 /// set. Without it the server defaults missing atespaces.
-pub async fn run_apply(server: &str, atespace: Option<&str>, args: &[String]) -> Result<(), Error> {
+pub async fn run_create(
+    server: &str,
+    atespace: Option<&str>,
+    args: &[String],
+) -> Result<(), Error> {
     let data = manifest_from_args(args)
         .await?
         .ok_or("missing required flag: -f <file>")?;
@@ -203,15 +207,15 @@ pub async fn run_apply(server: &str, atespace: Option<&str>, args: &[String]) ->
             serde_yaml_ng::from_str(&doc).map_err(|e| format!("decoding document {index}: {e}"))?
         };
         let left = deadline.saturating_duration_since(Instant::now());
-        let (kind, name, outcome) = apply_document(&mut client, &doc, &parsed, atespace, left)
+        let (kind, name) = create_document(&mut client, &doc, &parsed, atespace, left)
             .await
-            .map_err(|e| format!("applying document {index}: {e}"))?;
-        println!("{}.ax.io/{name} {outcome}", kind.to_lowercase());
+            .map_err(|e| format!("creating document {index}: {e}"))?;
+        println!("{}.ax.io/{name} created", kind.to_lowercase());
     }
     Ok(())
 }
 
-fn set_apply_atespace(meta: Option<&mut ObjectMeta>, atespace: Option<&str>) -> Result<(), Error> {
+fn set_create_atespace(meta: Option<&mut ObjectMeta>, atespace: Option<&str>) -> Result<(), Error> {
     let (Some(meta), Some(atespace)) = (meta, atespace) else {
         return Ok(());
     };
@@ -225,36 +229,17 @@ fn set_apply_atespace(meta: Option<&mut ObjectMeta>, atespace: Option<&str>) -> 
     Ok(())
 }
 
-/// Whether an apply created, changed or left alone a resource, from the
-/// lookup of the existing one.
-fn apply_outcome<S: PartialEq + Default + Clone>(
-    existing: Result<Option<S>, Status>,
-    new: &Option<S>,
-) -> Result<&'static str, Error> {
-    match existing {
-        Err(s) if s.code() == Code::NotFound => Ok("created"),
-        Err(s) => Err(format!("looking up existing resource: {}", go_status(&s))),
-        Ok(old) => {
-            if old.unwrap_or_default() == new.clone().unwrap_or_default() {
-                Ok("unchanged")
-            } else {
-                Ok("configured")
-            }
-        }
-    }
-}
-
 fn decode<T: Manifest>(doc: &str) -> Result<T, Error> {
     from_yaml(doc).map_err(|e| e.to_string())
 }
 
-async fn apply_document(
+async fn create_document(
     client: &mut AxConn,
     doc: &str,
     parsed: &Yaml,
     atespace: Option<&str>,
     timeout: Duration,
-) -> Result<(String, String, &'static str), Error> {
+) -> Result<(String, String), Error> {
     let kind = match parsed {
         Yaml::Null => String::new(),
         Yaml::Mapping(m) => match m.get("kind") {
@@ -275,29 +260,17 @@ async fn apply_document(
     match kind.as_str() {
         KIND_TASK => {
             let mut task: Task = decode(doc)?;
-            set_apply_atespace(task.metadata.as_mut(), atespace)?;
+            set_create_atespace(task.metadata.as_mut(), atespace)?;
             let res = client
                 .create_task(req(api::CreateTaskRequest { task: Some(task) }, timeout))
                 .await
                 .map_err(&err)?
                 .into_inner();
-            Ok((kind, meta_of(&res.metadata).0.into(), "created"))
+            Ok((kind, meta_of(&res.metadata).0.into()))
         }
         KIND_WORKSPACE => {
             let mut ws: Workspace = decode(doc)?;
-            set_apply_atespace(ws.metadata.as_mut(), atespace)?;
-            let (name, ns) = meta_of(&ws.metadata);
-            let existing = client
-                .get_workspace(req(
-                    api::GetWorkspaceRequest {
-                        atespace: ns.into(),
-                        name: name.into(),
-                    },
-                    timeout,
-                ))
-                .await
-                .map(|r| r.into_inner().spec);
-            let outcome = apply_outcome(existing, &ws.spec)?;
+            set_create_atespace(ws.metadata.as_mut(), atespace)?;
             let res = client
                 .create_workspace(req(
                     api::CreateWorkspaceRequest {
@@ -308,63 +281,30 @@ async fn apply_document(
                 .await
                 .map_err(&err)?
                 .into_inner();
-            Ok((kind, meta_of(&res.metadata).0.into(), outcome))
+            Ok((kind, meta_of(&res.metadata).0.into()))
         }
         KIND_GATEWAY => {
             let mut gw: Gateway = decode(doc)?;
-            set_apply_atespace(gw.metadata.as_mut(), atespace)?;
-            let (name, ns) = meta_of(&gw.metadata);
-            let existing = client
-                .get_gateway(req(
-                    api::GetGatewayRequest {
-                        atespace: ns.into(),
-                        name: name.into(),
-                    },
-                    timeout,
-                ))
-                .await
-                .map(|r| r.into_inner().spec);
-            let outcome = apply_outcome(existing, &gw.spec)?;
-            let res = if outcome == "created" {
-                client
-                    .create_gateway(req(
-                        api::CreateGatewayRequest { gateway: Some(gw) },
-                        timeout,
-                    ))
-                    .await
-            } else {
-                client
-                    .update_gateway(req(
-                        api::UpdateGatewayRequest { gateway: Some(gw) },
-                        timeout,
-                    ))
-                    .await
-            }
-            .map_err(&err)?
-            .into_inner();
-            Ok((kind, meta_of(&res.metadata).0.into(), outcome))
-        }
-        KIND_MODEL => {
-            let mut m: Model = decode(doc)?;
-            set_apply_atespace(m.metadata.as_mut(), atespace)?;
-            let (name, ns) = meta_of(&m.metadata);
-            let existing = client
-                .get_model(req(
-                    api::GetModelRequest {
-                        atespace: ns.into(),
-                        name: name.into(),
-                    },
-                    timeout,
-                ))
-                .await
-                .map(|r| r.into_inner().spec);
-            let outcome = apply_outcome(existing, &m.spec)?;
+            set_create_atespace(gw.metadata.as_mut(), atespace)?;
             let res = client
-                .update_model(req(api::UpdateModelRequest { model: Some(m) }, timeout))
+                .create_gateway(req(
+                    api::CreateGatewayRequest { gateway: Some(gw) },
+                    timeout,
+                ))
                 .await
                 .map_err(&err)?
                 .into_inner();
-            Ok((kind, meta_of(&res.metadata).0.into(), outcome))
+            Ok((kind, meta_of(&res.metadata).0.into()))
+        }
+        KIND_MODEL => {
+            let mut m: Model = decode(doc)?;
+            set_create_atespace(m.metadata.as_mut(), atespace)?;
+            let res = client
+                .create_model(req(api::CreateModelRequest { model: Some(m) }, timeout))
+                .await
+                .map_err(&err)?
+                .into_inner();
+            Ok((kind, meta_of(&res.metadata).0.into()))
         }
         "" => Err("missing kind".into()),
         other => Err(format!(
@@ -1407,42 +1347,45 @@ pub async fn run_promote(
         .unwrap_or_default();
 
     enum Step {
-        Gateway(Gateway, &'static str, Option<String>),
-        Workspace(Workspace, &'static str, bool),
+        Gateway(String, Option<Gateway>, Option<String>),
+        Workspace(Workspace, &'static str),
         Task(Task, &'static str),
         SuspendSource,
         Resume,
     }
     let mut steps = Vec::new();
 
-    if !task_gateway.is_empty() {
-        // Borrow rules: the closure above borrows target; use a local helper.
-        let existing = pollster_get_gateway(&target, &target_atespace, &task_gateway).await?;
+    let mut add_gateway = async |gateway_name: &str| -> Result<(), Error> {
+        let existing = get_target_gateway(&target, &target_atespace, gateway_name).await?;
         match existing {
-            Some(_) => steps.push(Step::Gateway(Gateway::default(), "reused", None)),
+            Some(_) => steps.push(Step::Gateway(gateway_name.into(), None, None)),
             None => {
                 let mut gw = source
                     .clone()
                     .get_gateway(api::GetGatewayRequest {
                         atespace: atespace.into(),
-                        name: task_gateway.clone(),
+                        name: gateway_name.into(),
                     })
                     .await
-                    .map_err(status_err(&format!("getting gateway {task_gateway:?}")))?
+                    .map_err(status_err(&format!("getting gateway {gateway_name:?}")))?
                     .into_inner();
                 let note = {
                     let uris = credential_uris(&gw);
                     (!uris.is_empty()).then(|| {
                         format!(
-                            "Note: the target must provide the credentials that gateway {task_gateway} injects: {}",
+                            "Note: the target must provide the credentials that gateway {gateway_name} injects: {}",
                             uris.join(", ")
                         )
                     })
                 };
                 gw.metadata = promote_meta(gw.metadata, &target_atespace);
-                steps.push(Step::Gateway(gw, "created", note));
+                steps.push(Step::Gateway(gateway_name.into(), Some(gw), note));
             }
         }
+        Ok(())
+    };
+    if !task_gateway.is_empty() {
+        add_gateway(&task_gateway).await?;
     }
 
     let ws_name = task
@@ -1487,10 +1430,21 @@ pub async fn run_promote(
                 ));
             }
         };
+        if existing.is_none()
+            && let Some(setup_gateway) = ws
+                .spec
+                .as_ref()
+                .and_then(|spec| spec.setup.as_ref())
+                .and_then(|setup| setup.gateway.as_ref())
+                .map(|gateway| gateway.name.as_str())
+                .filter(|gateway| !gateway.is_empty() && *gateway != task_gateway)
+        {
+            add_gateway(setup_gateway).await?;
+        }
         let mut ws = ws;
         ws.metadata = promote_meta(ws.metadata, &target_atespace);
         ws.status = None;
-        steps.push(Step::Workspace(ws, outcome, existing.is_none()));
+        steps.push(Step::Workspace(ws, outcome));
     }
 
     let existing = match target
@@ -1540,41 +1494,53 @@ pub async fn run_promote(
 
     for step in steps {
         match step {
-            Step::Gateway(gw, outcome, note) => {
-                let name = match gw.metadata.as_ref() {
-                    Some(meta) => format!("gateway.ax.io/{}", meta.name),
-                    None => format!("gateway.ax.io/{task_gateway}"),
+            Step::Gateway(name, gateway, note) => {
+                let resource = format!("gateway.ax.io/{name}");
+                let outcome = if gateway.is_some() {
+                    "created"
+                } else {
+                    "reused"
                 };
-                if !flags.preflight_only && outcome == "created" {
+                if !flags.preflight_only
+                    && let Some(gateway) = gateway
+                {
                     target
                         .clone()
-                        .create_gateway(api::CreateGatewayRequest { gateway: Some(gw) })
+                        .create_gateway(api::CreateGatewayRequest {
+                            gateway: Some(gateway),
+                        })
                         .await
-                        .map_err(status_err(&format!("{name} on the target")))?;
+                        .map_err(status_err(&format!("{resource} on the target")))?;
                 }
-                println!("{name} {outcome}");
+                println!("{resource} {outcome}");
                 if let Some(note) = note {
                     eprintln!("{note}");
                 }
             }
-            Step::Workspace(ws, outcome, create) => {
+            Step::Workspace(ws, outcome) => {
                 let ws_name = ws
                     .metadata
                     .as_ref()
-                    .map(|m| m.name.clone())
-                    .unwrap_or_default();
+                    .map_or("", |m| m.name.as_str())
+                    .to_owned();
                 if !flags.preflight_only {
-                    target
+                    match target
                         .clone()
                         .create_workspace(api::CreateWorkspaceRequest {
                             workspace: Some(ws),
                         })
                         .await
-                        .map_err(status_err(&format!(
-                            "workspace.ax.io/{ws_name} on the target"
-                        )))?;
+                    {
+                        // Create waits for a concurrent pre-warm of the same spec.
+                        Ok(_) => {}
+                        Err(error) if error.code() == Code::AlreadyExists => {}
+                        Err(error) => {
+                            return Err(status_err(&format!(
+                                "workspace.ax.io/{ws_name} on the target"
+                            ))(error));
+                        }
+                    }
                 }
-                let _ = create;
                 println!("workspace.ax.io/{ws_name} {outcome}");
             }
             Step::Task(task, outcome) => {
@@ -1634,7 +1600,7 @@ pub async fn run_promote(
     Ok(())
 }
 
-async fn pollster_get_gateway(
+async fn get_target_gateway(
     client: &AxConn,
     atespace: &str,
     name: &str,

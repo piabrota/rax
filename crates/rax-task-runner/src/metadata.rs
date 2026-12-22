@@ -61,6 +61,12 @@ pub struct ServerOptions {
     pub accept_pushes: bool,
 }
 
+#[derive(Default)]
+struct Assignments {
+    setup: Option<ObjectMeta>,
+    task: Option<ObjectMeta>,
+}
+
 struct Shared {
     task: RwLock<Option<Task>>,
     workspace: RwLock<Option<Workspace>>,
@@ -68,8 +74,9 @@ struct Shared {
     workspace_ready: AtomicBool,
     workspace_check_ready: AtomicBool,
     setup_failure: RwLock<Option<String>>,
-    pushed_setup: RwLock<Option<ObjectMeta>>,
-    pushed_task: RwLock<Option<ObjectMeta>>,
+    assignments: Mutex<Assignments>,
+    setup_result: watch::Sender<Option<Result<(), String>>>,
+    task_result: watch::Sender<Option<Result<(), String>>>,
     pushes: mpsc::Sender<Push>,
     guest: Mutex<Option<(Router, Option<rax_guest::process::Tracker>)>>,
     guest_cfg: Mutex<rax_guest::Config>,
@@ -120,8 +127,24 @@ impl Server {
                     ),
                 )
             })?;
+        Self::start_on(probe_lis, metadata_lis, task, workspace, opts)
+    }
+
+    pub(crate) fn start_on(
+        probe_lis: TcpListener,
+        metadata_lis: TcpListener,
+        task: Option<Task>,
+        workspace: Option<Workspace>,
+        opts: ServerOptions,
+    ) -> std::io::Result<Self> {
         let probe_addr = probe_lis.local_addr()?;
         let metadata_addr = metadata_lis.local_addr()?;
+        if !metadata_addr.ip().is_loopback() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "metadata listener must be bound to loopback",
+            ));
+        }
         let (pushes, push_rx) = mpsc::channel(2);
 
         let mut guest_cfg = rax_guest::Config {
@@ -146,8 +169,9 @@ impl Server {
             // WakeupProbe while /readyz?check=workspace reports the work.
             workspace_check_ready: AtomicBool::new(!opts.accept_pushes),
             setup_failure: RwLock::new(None),
-            pushed_setup: RwLock::new(None),
-            pushed_task: RwLock::new(None),
+            assignments: Mutex::new(Assignments::default()),
+            setup_result: watch::channel(None).0,
+            task_result: watch::channel(None).0,
             pushes,
             guest: Mutex::new(None),
             guest_cfg: Mutex::new(guest_cfg),
@@ -179,18 +203,54 @@ impl Server {
                 .route(RUNNER_SETUP_PATH, post(setup_push))
                 .route(RUNNER_TASK_PATH, post(task_push));
         }
+        let agent_addr = std::env::var("AX_AGENT_ADDR").unwrap_or_default();
+        let agent_addr = if agent_addr.is_empty() {
+            "127.0.0.1:7777"
+        } else {
+            &agent_addr
+        };
+        let agent = tonic::transport::Endpoint::from_shared(format!("http://{agent_addr}"))
+            .ok()
+            .filter(|endpoint| {
+                endpoint.uri().host().is_some_and(|host| {
+                    host == "localhost"
+                        || host
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                })
+            })
+            .map(|endpoint| endpoint.connect_lazy());
         let fallback_shared = shared.clone();
         let probe = probe
-            .fallback(move |req: Request| async move {
-                let grpc = fallback_shared
-                    .guest
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|(r, _)| r.clone());
-                match grpc {
-                    Some(grpc) if is_grpc(&req) => grpc.oneshot(req).await.into_response(),
-                    _ => not_found(),
+            .fallback(move |req: Request| {
+                let agent = agent.clone();
+                let fallback_shared = fallback_shared.clone();
+                async move {
+                    if req.uri().path().starts_with("/ax.v1alpha1.AgentService/")
+                        && req.version() == axum::http::Version::HTTP_2
+                        && is_grpc(&req)
+                    {
+                        let Some(agent) = agent.as_ref() else {
+                            return tonic::Status::failed_precondition("invalid AX_AGENT_ADDR")
+                                .into_http::<axum::body::Body>();
+                        };
+                        return match agent.clone().oneshot(req.map(tonic::body::Body::new)).await {
+                            Ok(response) => response.map(axum::body::Body::new),
+                            Err(_) => tonic::Status::unavailable("session harness is unavailable")
+                                .into_http::<axum::body::Body>(),
+                        };
+                    }
+                    let grpc = fallback_shared
+                        .guest
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .map(|(r, _)| r.clone());
+                    match grpc {
+                        Some(grpc) if is_grpc(&req) => grpc.oneshot(req).await.into_response(),
+                        _ => not_found(),
+                    }
                 }
             })
             .with_state(shared.clone());
@@ -320,6 +380,20 @@ impl Server {
         *self.shared.setup_failure.write().unwrap() = Some(err.to_owned());
     }
 
+    pub(crate) fn finish_setup_push(&self, result: Result<(), String>) {
+        self.shared.setup_result.send_replace(Some(result));
+    }
+
+    pub(crate) fn finish_task_push(&self, result: Result<(), String>) {
+        self.shared.task_result.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(result);
+            true
+        });
+    }
+
     /// Stops both listeners, letting open requests finish for a few seconds.
     pub async fn stop(self) {
         let _ = self.shutdown.send(true);
@@ -443,49 +517,28 @@ async fn goal_text(State(shared): State<Arc<Shared>>) -> Response {
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], goal).into_response()
 }
 
-/// Accepts a Workspace to set up. Replies 202 when it accepts the Workspace,
-/// 200 when it already has, and 409 when the runner holds other work.
+/// Accepts a Workspace and waits for setup to finish.
 async fn setup_push(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
-    let ws: Workspace = match decode_push(&body, &[0]) {
+    let ws: Workspace = match decode_push(&body, &[PushKind::Workspace]) {
         Ok(mut objs) => match objs.remove(0) {
             PushObject::Workspace(ws) => ws,
             _ => return text_error(StatusCode::BAD_REQUEST, "decoding push: expected workspace"),
         },
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &e),
     };
-    let same = |a: &ObjectMeta, b: &ObjectMeta| {
-        a.atespace == b.atespace && a.name == b.name && a.uid == b.uid
-    };
-    let meta = ws.metadata.clone().unwrap_or_default();
-    if shared.pushed_task.read().unwrap().is_some() {
-        return text_error(StatusCode::CONFLICT, "runner is running a task");
-    }
-    {
-        let mut pushed = shared.pushed_setup.write().unwrap();
-        match pushed.as_ref() {
-            Some(existing) if same(existing, &meta) => return StatusCode::OK.into_response(),
-            Some(_) => {
-                return text_error(
-                    StatusCode::CONFLICT,
-                    "runner is setting up another workspace",
-                );
-            }
-            None => *pushed = Some(meta),
-        }
-    }
-    let _ = shared
-        .pushes
-        .send(Push {
+    wait_for_push(
+        &shared,
+        Push {
             task: None,
             workspace: Some(ws),
-        })
-        .await;
-    StatusCode::ACCEPTED.into_response()
+        },
+    )
+    .await
 }
 
 /// Accepts a Task, optionally followed by its bound Workspace.
 async fn task_push(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
-    let mut objs = match decode_push(&body, &[0, 1]) {
+    let mut objs = match decode_push(&body, &[PushKind::Task, PushKind::Workspace]) {
         Ok(objs) => objs,
         Err(e) => return text_error(StatusCode::BAD_REQUEST, &e),
     };
@@ -501,26 +554,70 @@ async fn task_push(State(shared): State<Arc<Shared>>, body: Bytes) -> Response {
         Some(task) => task,
         None => return text_error(StatusCode::BAD_REQUEST, "decoding push: expected task"),
     };
-    let same = |a: &ObjectMeta, b: &ObjectMeta| {
-        a.atespace == b.atespace && a.name == b.name && a.uid == b.uid
-    };
-    let meta = task.metadata.clone().unwrap_or_default();
-    {
-        let mut pushed = shared.pushed_task.write().unwrap();
-        match pushed.as_ref() {
-            Some(existing) if same(existing, &meta) => return StatusCode::OK.into_response(),
-            Some(_) => return text_error(StatusCode::CONFLICT, "runner is running another task"),
-            None => *pushed = Some(meta),
-        }
-    }
-    let _ = shared
-        .pushes
-        .send(Push {
+    wait_for_push(
+        &shared,
+        Push {
             task: Some(task),
             workspace,
-        })
-        .await;
-    StatusCode::ACCEPTED.into_response()
+        },
+    )
+    .await
+}
+
+async fn wait_for_push(shared: &Shared, push: Push) -> Response {
+    let is_task = push.task.is_some();
+    let meta = match (&push.task, &push.workspace) {
+        (Some(task), _) => task.metadata.clone(),
+        (None, Some(workspace)) => workspace.metadata.clone(),
+        (None, None) => None,
+    }
+    .unwrap_or_default();
+    let result = if is_task {
+        &shared.task_result
+    } else {
+        &shared.setup_result
+    };
+    let mut result = result.subscribe();
+    {
+        let mut assignments = shared.assignments.lock().unwrap();
+        let slot = if is_task {
+            if assignments.setup.is_some() && shared.setup_result.borrow().is_none() {
+                return text_error(StatusCode::CONFLICT, "runner is setting up a workspace");
+            }
+            &mut assignments.task
+        } else {
+            if assignments.task.is_some() {
+                return text_error(StatusCode::CONFLICT, "runner is running a task");
+            }
+            &mut assignments.setup
+        };
+        if let Some(existing) = slot {
+            if existing.atespace != meta.atespace
+                || existing.name != meta.name
+                || existing.uid != meta.uid
+            {
+                return text_error(StatusCode::CONFLICT, "runner already holds different work");
+            }
+        } else {
+            // Register and enqueue together, before the handler can be canceled.
+            if shared.pushes.try_send(push).is_err() {
+                return text_error(StatusCode::SERVICE_UNAVAILABLE, "runner cannot accept work");
+            }
+            *slot = Some(meta);
+        }
+    }
+    match result.wait_for(Option::is_some).await {
+        Ok(value) => match value.as_ref().unwrap() {
+            Ok(()) => StatusCode::OK.into_response(),
+            Err(error) => text_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+        },
+        Err(_) => text_error(StatusCode::SERVICE_UNAVAILABLE, "runner stopped"),
+    }
+}
+
+enum PushKind {
+    Task,
+    Workspace,
 }
 
 enum PushObject {
@@ -530,7 +627,7 @@ enum PushObject {
 
 /// Decodes the YAML documents of a push body in order, treating each index as
 /// a task or workspace.
-fn decode_push(body: &[u8], kinds: &[u8]) -> Result<Vec<PushObject>, String> {
+fn decode_push(body: &[u8], kinds: &[PushKind]) -> Result<Vec<PushObject>, String> {
     if body.len() > MAX_PUSH_BYTES {
         return Err("push body is too large".into());
     }
@@ -548,10 +645,10 @@ fn decode_push(body: &[u8], kinds: &[u8]) -> Result<Vec<PushObject>, String> {
             break;
         }
         let obj = match kinds[i] {
-            0 => PushObject::Task(
+            PushKind::Task => PushObject::Task(
                 from_json_lenient(value).map_err(|e| format!("decoding push: {e}"))?,
             ),
-            _ => PushObject::Workspace(
+            PushKind::Workspace => PushObject::Workspace(
                 from_json_lenient(value).map_err(|e| format!("decoding push: {e}"))?,
             ),
         };

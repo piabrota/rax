@@ -69,8 +69,7 @@ pub const EGRESS_TRUST_BUNDLE_PATH: &str = "/run/ate/egress-trust-bundle/trust-b
 
 /// Where a runner volume image is mounted read-only in a task's container when
 /// the server is configured with one; the container then runs
-/// `RUNNER_MOUNT_PATH/rax-runner`. It is not `/ax`, because the runner writes
-/// its own state there.
+/// `RUNNER_MOUNT_PATH/ax-runner` and writes its state under `/ax`.
 pub const RUNNER_MOUNT_PATH: &str = "/opt/ax";
 
 /// The port on which the runner serves its control endpoints.

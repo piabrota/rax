@@ -11,6 +11,9 @@
 mod lock;
 mod memory;
 mod postgres;
+mod session;
+
+pub use session::{SessionRecord, SessionStore};
 
 use async_trait::async_trait;
 use rax_api::v1alpha1::{Gateway, Model, ObjectMeta, Task, TaskStatus, Workspace, WorkspaceStatus};
@@ -29,6 +32,8 @@ pub const DEFAULT_PAGE_LIMIT: i64 = 50;
 pub enum StoreError {
     #[error("resource not found")]
     NotFound,
+    #[error("resource changed or already exists")]
+    Conflict,
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -36,6 +41,22 @@ pub enum StoreError {
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// Resources that a Task can bind by name within its atespace.
+#[derive(Clone, Copy)]
+pub enum TaskBinding {
+    Workspace,
+    Gateway,
+}
+
+impl TaskBinding {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Gateway => "gateway",
+        }
+    }
+}
 
 /// Task records. The server reaches these only through its task helpers, which
 /// strip the actor-owned status before writing and fill it in after reading.
@@ -49,6 +70,13 @@ pub trait TaskStore: Send + Sync {
     /// empty or `*`, most recently saved first. A `limit` of zero or less
     /// means [`DEFAULT_PAGE_LIMIT`].
     async fn list_tasks(&self, atespace: &str, limit: i64, offset: i64) -> Result<Vec<Task>>;
+    /// Finds the newest task that binds this resource.
+    async fn find_bound_task(
+        &self,
+        binding: TaskBinding,
+        atespace: &str,
+        name: &str,
+    ) -> Result<Option<String>>;
     /// Replaces only the status of a task. It does not change the task's
     /// position in lists.
     async fn update_task_status(
@@ -101,9 +129,9 @@ pub trait ResourceStore: Send + Sync {
 }
 
 /// A complete store backend.
-pub trait Store: TaskStore + ResourceStore {}
+pub trait Store: TaskStore + ResourceStore + SessionStore {}
 
-impl<T: TaskStore + ResourceStore> Store for T {}
+impl<T: TaskStore + ResourceStore + SessionStore> Store for T {}
 
 pub(crate) fn default_atespace(atespace: &str) -> &str {
     if atespace.is_empty() {
@@ -211,6 +239,50 @@ pub(crate) mod testing {
     }
 
     pub async fn conformance(s: &dyn Store) {
+        let mut session = SessionRecord {
+            session: rax_api::v1alpha1::Session {
+                atespace: "default".into(),
+                id: "store-session".into(),
+                ..Default::default()
+            },
+            version: 1,
+            state: b"cursor".to_vec(),
+        };
+        s.delete_session("default", "store-session").await.unwrap();
+        s.create_session(&session).await.unwrap();
+        assert!(matches!(
+            s.create_session(&session).await,
+            Err(StoreError::Conflict)
+        ));
+        let mut stale = session.clone();
+        let event = rax_api::v1alpha1::Event {
+            seq: 99,
+            ..Default::default()
+        };
+        s.save_session(&mut session, Some(event.clone()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            s.save_session(&mut stale, Some(event)).await,
+            Err(StoreError::Conflict)
+        ));
+        let events = s
+            .session_events("default", "store-session", 0)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 1);
+        let fetched = s.get_session("default", "store-session").await.unwrap();
+        assert_eq!(fetched.session.last_seq, 1);
+        assert_eq!(fetched.state, b"cursor");
+        s.delete_session("default", "store-session").await.unwrap();
+        assert!(
+            s.session_events("default", "store-session", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
         // Saving fills in defaults.
         let mut t = task("", "a");
         s.save_task(&mut t).await.unwrap();
@@ -257,6 +329,31 @@ pub(crate) mod testing {
         let all = s.list_tasks("*", 0, 0).await.unwrap();
         assert_eq!(names(&all, |t| &t.metadata), ["d", "c", "b", "a"]);
         assert_eq!(s.list_tasks("", 0, 0).await.unwrap().len(), 4);
+
+        // A resource can only be bound by a task in its own atespace.
+        let mut bound = list[1].clone();
+        let spec = bound.spec.as_mut().unwrap();
+        spec.workspace = Some(rax_api::v1alpha1::WorkspaceRef {
+            name: "shared".into(),
+            ..Default::default()
+        });
+        spec.gateway = Some(rax_api::v1alpha1::GatewayRef {
+            name: "shared".into(),
+        });
+        s.save_task(&mut bound).await.unwrap();
+        for binding in [TaskBinding::Workspace, TaskBinding::Gateway] {
+            assert_eq!(
+                s.find_bound_task(binding, "default", "shared")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("b")
+            );
+            assert_eq!(
+                s.find_bound_task(binding, "other", "shared").await.unwrap(),
+                None
+            );
+        }
 
         // Pagination.
         let page = s.list_tasks("default", 2, 1).await.unwrap();

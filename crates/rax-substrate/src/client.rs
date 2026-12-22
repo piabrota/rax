@@ -401,6 +401,7 @@ impl Client {
             ActorState::Crashed => {
                 let req = RevertActorRequest {
                     actor: objref(atespace, name),
+                    options: None,
                 };
                 match self
                     .call(
@@ -451,10 +452,28 @@ impl Client {
         }
     }
 
+    /// Restores a crashed actor's last snapshot.
+    pub async fn revert_actor(&self, atespace: &str, name: &str) -> Result<()> {
+        let req = RevertActorRequest {
+            actor: objref(atespace, name),
+            options: None,
+        };
+        self.call(
+            "RevertActor",
+            ABORTED_OR_UNAVAILABLE,
+            req,
+            |mut c, r| async move { c.revert_actor(r).await },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| Error::new(format!("reverting actor {atespace}/{name}"), e))
+    }
+
     /// Resumes the actor onto a worker and returns it with the worker's IP.
     pub async fn resume_actor(&self, atespace: &str, name: &str) -> Result<(Actor, String)> {
         let req = ResumeActorRequest {
             actor: objref(atespace, name),
+            options: None,
         };
         let resp = self
             .call(
@@ -496,6 +515,7 @@ impl Client {
             name,
             Some(SuspendOptions {
                 mode: DurabilityMode::Synchronous as i32,
+                ..Default::default()
             }),
         )
         .await

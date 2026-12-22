@@ -1,18 +1,20 @@
-# The runner volume: an image that holds only the static rax-runner.
+# The runner volume: an image that holds only the statically linked task runner.
 #
 # It is never run as a container. Agent Substrate mounts it read-only into a
 # task's container as an image volume, and the container runs the runner from
-# /opt/ax/rax-runner, so task images can be pure agent images without the
+# /opt/ax/ax-runner, so task images can be pure agent images without the
 # runner baked in. Set --runner-volume-image (or AX_RUNNER_VOLUME_IMAGE) to a
 # digest-pinned build of this image.
 
-FROM rust:1-bookworm AS build
+FROM rust:1-alpine AS build
 WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p rax-task-runner && \
-    cp target/release/rax-task-runner /rax-runner
+    target="$(rustc -vV | sed -n 's/^host: //p')" && \
+    RUSTFLAGS="-C target-feature=+crt-static" \
+    cargo build --target "${target}" --release --locked -p rax-task-runner && \
+    cp "target/${target}/release/rax-task-runner" /ax-runner
 
 FROM scratch
-COPY --from=build /rax-runner /rax-runner
+COPY --from=build /ax-runner /ax-runner

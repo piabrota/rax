@@ -5,6 +5,7 @@ pub mod args;
 pub mod commands;
 pub mod describe;
 pub mod format;
+mod installer;
 pub mod router_tls;
 pub mod trace;
 pub mod tunnel;
@@ -19,7 +20,7 @@ Usage:
   rax [command] [flags]
 
 Available Commands:
-  apply -f <file|URL>      Apply resources (tasks, workspaces, gateways, models) from a file, URL, or stdin
+  create -f <file|URL>     Create resources (tasks, workspaces, gateways, models) from a file, URL, or stdin
   get tasks               List tasks
   get task <name>         Get a specific task
   get workspaces          List workspaces
@@ -43,6 +44,9 @@ Available Commands:
   delete model <name>     Delete a model
   ctx, context [name]     List or switch active Kubernetes context
   tunnel <list|stop>      Manage background tunnels to Kubernetes clusters
+  install                 Install or upgrade RAX on Agent Substrate
+  uninstall               Remove RAX while preserving PostgreSQL data
+  local <start|stop|status|delete> Manage a local Kind environment
   version                 Print RAX version
 
 Flags:
@@ -82,6 +86,9 @@ pub fn run(argv: Vec<String>) -> i32 {
         "ctx" | "context" => {
             return commands::run_context(&opts.kube_context, &opts.args).map_or_else(fail, |_| 0);
         }
+        "install" | "uninstall" | "local" => {
+            return installer::run(&opts).map_or_else(fail, |_| 0);
+        }
         "tunnel" => return commands::run_tunnel(&opts.args).map_or_else(fail, |_| 0),
         "promote" => {
             // Answer help and usage errors before resolving a server.
@@ -116,7 +123,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
 
     let known = [
-        "apply", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
+        "create", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
     ];
     if !known.contains(&opts.cmd.as_str()) {
         eprintln!("unknown command: {}", opts.cmd);
@@ -155,9 +162,9 @@ pub fn run(argv: Vec<String>) -> i32 {
     let atespace = opts.atespace.clone();
     let result = rt.block_on(async {
         match opts.cmd.as_str() {
-            "apply" => {
+            "create" => {
                 let flag = opts.atespace_explicit.then_some(atespace.as_str());
-                commands::run_apply(&server, flag, &opts.args).await
+                commands::run_create(&server, flag, &opts.args).await
             }
             "get" => commands::run_get(&server, &atespace, &opts.args).await,
             "describe" => commands::run_describe(&server, &atespace, &opts.args).await,

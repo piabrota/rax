@@ -7,6 +7,7 @@
 //! [`Reconciler`]; both are
 //! implemented on top of the Substrate client.
 
+pub mod agent;
 pub mod axattr;
 pub mod controller;
 mod http;
@@ -20,7 +21,7 @@ use async_trait::async_trait;
 use rax_api::v1alpha1::{Gateway, Task, Workspace};
 use tonic::{Code, Status};
 
-pub use http::router;
+pub use http::{router, router_with_agent};
 pub use service::{AxService, ServerOptions};
 
 /// The state of a task's actor on Agent Substrate.
@@ -96,18 +97,24 @@ pub trait Actors: Send + Sync {
 /// rest of the status from the actor.
 #[async_trait]
 pub trait Reconciler: Send + Sync {
-    /// Provisions the task's actor and suspends it, then binds its gateway,
-    /// so the actor is suspended even when binding fails. A failure to
-    /// suspend the actor itself is returned without changing the task's
-    /// status.
+    /// Provisions and suspends a new task.
+    async fn provision(
+        &self,
+        task: &mut Task,
+        workspace: Option<Workspace>,
+        gateway: Option<Gateway>,
+    ) -> Result<(), Status> {
+        self.suspend(task, workspace, gateway).await
+    }
+
+    /// Suspends an existing task.
     async fn suspend(
         &self,
         task: &mut Task,
         workspace: Option<Workspace>,
         gateway: Option<Gateway>,
     ) -> Result<(), Status>;
-    /// Provisions the task's actor, binds its gateway, resumes the actor, and
-    /// waits a little for its workspace to be set up, recording the result in
+    /// Resumes an existing task and records workspace readiness in
     /// `WorkspaceReady`.
     async fn resume(
         &self,

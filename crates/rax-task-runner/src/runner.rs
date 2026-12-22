@@ -11,10 +11,13 @@ use std::time::{Duration, SystemTime};
 use rax_api::EGRESS_TRUST_BUNDLE_PATH;
 use rax_api::v1alpha1::{McpConfig, Task, TaskSpec, Workspace};
 use sha2::{Digest, Sha256};
-use tokio::process::{Child, Command};
+use tokio::{
+    net::TcpListener,
+    process::{Child, Command},
+};
 
 use crate::metadata::{Server, ServerOptions};
-use crate::workspace::{DEFAULT_AX_DIR, setup_workspace};
+use crate::workspace::{DEFAULT_AX_DIR, setup_workspace_with_env};
 
 /// Where the probe and guest server listens by default: the port Agent
 /// Substrate probes for readiness.
@@ -25,6 +28,8 @@ pub const DEFAULT_METADATA_PORT: u16 = 8099;
 /// How long a running command gets to exit after SIGTERM on shutdown before
 /// it is killed.
 const STOP_GRACE_PERIOD: Duration = Duration::from_secs(10);
+const TASK_UID: u32 = 1000;
+const TASK_GID: u32 = 1000;
 
 /// The variables through which common tools find their CA certificates.
 pub const CA_BUNDLE_ENV: [&str; 5] = [
@@ -54,8 +59,8 @@ pub const DEFAULT_LAUNCHER_PATH: &str = "/usr/local/bin/ax-launcher";
 const DEPRECATED_LAUNCHER_PATH: &str = "/usr/local/bin/ax-harness";
 /// Where the launcher's files are written. It is rewritten on every start.
 pub const DEFAULT_RUN_DIR: &str = "/run/ax";
-/// Records, under the workspace's `.ax` directory, that the launcher finished.
-const LAUNCHER_DONE_FILE: &str = "launcher-done";
+/// Records successful task completion in the durable workspace.
+const TASK_DONE_FILE: &str = "task-done";
 
 /// The name under which git starts this program to ask for the credentials
 /// of an HTTPS remote. The program answers with a placeholder, which is
@@ -149,6 +154,8 @@ pub struct Config {
     pub launcher_path: Option<PathBuf>,
     /// Ignore `task` and `workspace` and wait for the server to push them.
     pub await_push: bool,
+    /// Root of a workspace-only setup push. Defaults to the workspace mount.
+    pub setup_workspace_path: Option<PathBuf>,
     /// Rewrites the task before it runs, whether pushed or configured.
     pub prepare_task: Option<PrepareTask>,
     /// Overrides whether a pushed task runs as UID and GID 1000 when the
@@ -159,7 +166,25 @@ pub struct Config {
 }
 
 /// Runs the task-runner lifecycle until `shutdown` completes.
-pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+pub async fn run(cfg: Config, shutdown: impl Future<Output = ()>) -> Result<(), String> {
+    run_inner(cfg, None, shutdown).await
+}
+
+/// Runs on two listeners the caller has already bound, for embedding.
+pub async fn run_on_listeners(
+    cfg: Config,
+    probe: TcpListener,
+    metadata: TcpListener,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
+    run_inner(cfg, Some((probe, metadata)), shutdown).await
+}
+
+async fn run_inner(
+    mut cfg: Config,
+    listeners: Option<(TcpListener, TcpListener)>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), String> {
     let port = if cfg.port == 0 {
         DEFAULT_PORT
     } else {
@@ -179,11 +204,8 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         .clone()
         .unwrap_or_else(|| PathBuf::from(EGRESS_TRUST_BUNDLE_PATH));
     let askpass = link_git_askpass(&ax_dir);
-    // Set before any work is taken: a workspace can be set up without a task.
-    // SAFETY: the runner sets its own environment before starting any thread.
-    unsafe { std::env::set_var(WORKSPACE_ENV, rax_api::DEFAULT_WORKSPACE_PATH) };
     if cfg.await_push {
-        return run_pushed(cfg, port, metadata_port, ca_bundle, shutdown).await;
+        return run_pushed(cfg, port, metadata_port, ca_bundle, listeners, shutdown).await;
     }
 
     let mut task = cfg.task.clone();
@@ -207,8 +229,15 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
         .and_then(|t| t.spec.clone())
         .unwrap_or_default();
     let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+    let setup_env = task_environment(
+        &TaskSpec::default(),
+        &ca_bundle,
+        askpass.as_deref(),
+        ws_path,
+    );
     let guest_env: HashMap<String, String> = task_env.iter().cloned().collect();
-    let server = Server::start(
+    let server = start_server(
+        listeners,
         port,
         task.clone(),
         cfg.workspace.clone(),
@@ -225,15 +254,17 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
     let metadata_url = server.metadata_url();
 
     let workspace = cfg.workspace.clone();
+    let default_task = Task::default();
     let result = supervise(
         &server,
         &mut cfg,
-        &spec,
+        task.as_ref().unwrap_or(&default_task),
         workspace.as_ref(),
         ws_path,
         &ws_name,
         &metadata_url,
         &task_env,
+        &setup_env,
         false,
         shutdown,
     )
@@ -243,6 +274,19 @@ pub async fn run(mut cfg: Config, shutdown: impl Future<Output = ()>) -> Result<
     result
 }
 
+async fn start_server(
+    listeners: Option<(TcpListener, TcpListener)>,
+    port: u16,
+    task: Option<Task>,
+    workspace: Option<Workspace>,
+    options: ServerOptions,
+) -> std::io::Result<Server> {
+    match listeners {
+        Some((probe, metadata)) => Server::start_on(probe, metadata, task, workspace, options),
+        None => Server::start(port, task, workspace, options).await,
+    }
+}
+
 /// Serves the probe port until the server pushes a task. A pushed workspace
 /// is set up first, so a snapshot of the actor holds the prepared workspace.
 async fn run_pushed(
@@ -250,13 +294,15 @@ async fn run_pushed(
     port: u16,
     metadata_port: u16,
     ca_bundle: PathBuf,
+    listeners: Option<(TcpListener, TcpListener)>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
     tracing::info!(
         port,
         "initializing AX task runner; waiting for work from ax-server"
     );
-    let server = Server::start(
+    let server = start_server(
+        listeners,
         port,
         None,
         None,
@@ -297,17 +343,31 @@ async fn run_pushed(
                     .map_or("", |m| m.name.as_str()),
                 "setting up pushed workspace"
             );
-            match setup_workspace(
-                ws.as_ref(),
-                rax_api::DEFAULT_WORKSPACE_PATH,
-                Path::new(DEFAULT_AX_DIR),
-            )
-            .await
-            {
-                Ok(_) => server.set_workspace_check_ready(true),
+            let setup_path = cfg
+                .setup_workspace_path
+                .as_deref()
+                .unwrap_or_else(|| Path::new(rax_api::DEFAULT_WORKSPACE_PATH));
+            let setup_path = setup_path
+                .to_str()
+                .ok_or("setup workspace path is not UTF-8")?;
+            let setup_env = task_environment(
+                &TaskSpec::default(),
+                &ca_bundle,
+                askpass.as_deref(),
+                setup_path,
+            );
+            match setup_workspace_with_env(ws.as_ref(), setup_path, &ax_dir, &setup_env).await {
+                Ok(_) => {
+                    if drop {
+                        handoff_workspace(setup_path);
+                    }
+                    server.set_workspace_check_ready(true);
+                    server.finish_setup_push(Ok(()));
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "workspace setup failed");
                     server.set_setup_failed(&e.to_string());
+                    server.finish_setup_push(Err(e.to_string()));
                 }
             }
             continue;
@@ -320,7 +380,9 @@ async fn run_pushed(
             Some(prepare) => match prepare(task, push.workspace.clone()) {
                 Ok(t) => t,
                 Err(e) => {
-                    server.set_setup_failed(&format!("preparing task: {e}"));
+                    let error = format!("preparing task: {e}");
+                    server.set_setup_failed(&error);
+                    server.finish_task_push(Err(error));
                     let _ = tokio::time::timeout(Duration::from_secs(300), &mut shutdown).await;
                     break Ok(());
                 }
@@ -336,6 +398,12 @@ async fn run_pushed(
         let ws_path = task_workspace_path(&task);
         let spec = task.spec.clone().unwrap_or_default();
         let task_env = task_environment(&spec, &ca_bundle, askpass.as_deref(), ws_path);
+        let setup_env = task_environment(
+            &TaskSpec::default(),
+            &ca_bundle,
+            askpass.as_deref(),
+            ws_path,
+        );
         server.set_guest_env(&task_env);
         server.update_assignment(Some(task.clone()), push.workspace.clone(), goal);
         let metadata_url = server.metadata_url();
@@ -343,7 +411,7 @@ async fn run_pushed(
         let out = supervise(
             &server,
             &mut cfg,
-            &spec,
+            &task,
             pushed_ws.as_ref(),
             ws_path,
             &task
@@ -354,6 +422,7 @@ async fn run_pushed(
                 .unwrap_or_default(),
             &metadata_url,
             &task_env,
+            &setup_env,
             drop,
             &mut shutdown,
         )
@@ -361,6 +430,7 @@ async fn run_pushed(
         if let Err(e) = out {
             tracing::error!(error = %e, "task failed to start");
             server.set_setup_failed(&e);
+            server.finish_task_push(Err(e));
             // Keep the failed sandbox up until the runner is stopped.
             let _ = (&mut shutdown).await;
         }
@@ -434,14 +504,31 @@ fn write_launcher_files(
             .push((env.to_owned(), p.to_string_lossy().into_owned()));
         h.update(format!("{name}={}:{data};", data.len()).as_bytes());
     }
+    let (atespace, name, uid) = task.metadata.as_ref().map_or(("", "", ""), |meta| {
+        (
+            meta.atespace.as_str(),
+            meta.name.as_str(),
+            meta.uid.as_str(),
+        )
+    });
+    h.update(
+        format!(
+            "task={}:{atespace}/{}:{name}/{}:{uid};",
+            atespace.len(),
+            name.len(),
+            uid.len()
+        )
+        .as_bytes(),
+    );
     out.env
         .push((SESSION_ID_ENV.into(), spec.session_id.clone()));
     h.update(format!("session-id={}:{};", spec.session_id.len(), spec.session_id).as_bytes());
-    let output = Path::new(ws_path).join(".ax").join("output");
-    if let Some(parent) = output.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("creating {}: {e}", parent.display()))?;
+    h.update(format!("commands={};", spec.commands.len()).as_bytes());
+    for command in &spec.commands {
+        h.update(format!("cmd={}:{command};", command.len()).as_bytes());
     }
+    let output = Path::new(ws_path).join(".ax").join("output");
+    ensure_marker_dir(ws_path).map_err(|e| format!("creating workspace .ax directory: {e}"))?;
     out.env.push((
         OUTPUT_FILE_ENV.to_owned(),
         output.to_string_lossy().into_owned(),
@@ -509,12 +596,7 @@ fn mcp_servers(mcp: Option<&McpConfig>) -> BTreeMap<String, serde_json::Value> {
 
 /// The launcher command for a task without `spec.commands`, or `None` when
 /// nothing should run.
-fn launcher_command(
-    launcher: &Path,
-    ws_path: &str,
-    task: &Task,
-    files: &LauncherFiles,
-) -> Option<Vec<String>> {
+fn launcher_command(launcher: &Path, task: &Task) -> Option<Vec<String>> {
     if task
         .spec
         .as_ref()
@@ -539,21 +621,118 @@ fn launcher_command(
         tracing::info!(launcher = %launcher.display(), "no task command and no launcher in the image; serving metadata until stopped");
         return None;
     }
-    let done = Path::new(ws_path).join(".ax").join(LAUNCHER_DONE_FILE);
-    if let Ok(previous) = std::fs::read_to_string(&done)
-        && previous == files.digest
-    {
-        tracing::info!("launcher already finished for this goal; not starting it again");
-        return None;
-    }
     Some(vec![launcher.to_string_lossy().into_owned()])
 }
 
-fn mark_launcher_done(ws_path: &str, files: &LauncherFiles) {
-    let p = Path::new(ws_path).join(".ax").join(LAUNCHER_DONE_FILE);
-    if let Err(e) = std::fs::write(&p, &files.digest) {
-        tracing::warn!(path = %p.display(), error = %e, "failed to record that the launcher finished");
+const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
+fn handoff_workspace(ws_path: &str) {
+    use rustix::fs::{Mode, open};
+    let result = open(ws_path, DIRECTORY_FLAGS, Mode::empty()).and_then(|dir| handoff_tree(&dir));
+    if let Err(error) = result {
+        tracing::warn!(path = ws_path, %error, "failed to hand workspace ownership to the task user");
     }
+}
+
+fn handoff_tree(dir: &std::os::fd::OwnedFd) -> rustix::io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, FileType, Mode, chownat, fchown, openat};
+    use rustix::process::{Gid, Uid};
+    let uid = Some(Uid::from_raw(TASK_UID));
+    let gid = Some(Gid::from_raw(TASK_GID));
+    // Resolve every child against an open directory and leave symlink targets
+    // untouched, even if a guest changes an entry during the walk.
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") || entry.file_type() == FileType::Symlink {
+            continue;
+        }
+        match openat(dir, name, DIRECTORY_FLAGS, Mode::empty()) {
+            Ok(child) => handoff_tree(&child)?,
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {
+                chownat(dir, name, uid, gid, AtFlags::SYMLINK_NOFOLLOW)?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    fchown(dir, uid, gid)
+}
+
+fn marker_dir(ws_path: &str) -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, open, openat};
+    let workspace = open(ws_path, DIRECTORY_FLAGS, Mode::empty())?;
+    openat(&workspace, ".ax", DIRECTORY_FLAGS, Mode::empty())
+}
+
+fn ensure_marker_dir(ws_path: &str) -> std::io::Result<()> {
+    use rustix::fs::{Mode, mkdirat, open, openat};
+    let workspace = open(ws_path, DIRECTORY_FLAGS, Mode::empty())?;
+    if matches!(
+        openat(&workspace, ".ax", DIRECTORY_FLAGS, Mode::empty()),
+        Err(rustix::io::Errno::NOENT)
+    ) {
+        as_dir_owner(&workspace, || {
+            match mkdirat(&workspace, ".ax", Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+                Err(error) => Err(error.into()),
+            }
+        })?;
+    }
+    openat(&workspace, ".ax", DIRECTORY_FLAGS, Mode::empty())?;
+    Ok(())
+}
+
+fn as_dir_owner(
+    dir: &std::os::fd::OwnedFd,
+    write: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use rustix::fs::{fchown, fstat};
+    use rustix::process::{Uid, geteuid};
+    let owner = Uid::from_raw(fstat(dir)?.st_uid);
+    let current = geteuid();
+    // The runner may retain CAP_CHOWN without CAP_DAC_OVERRIDE after setup.
+    let restore = current.is_root() && owner != current && fchown(dir, Some(current), None).is_ok();
+    let result = write();
+    if restore {
+        fchown(dir, Some(owner), None)?;
+    }
+    result
+}
+
+fn task_done(ws_path: &str, digest: &str) -> bool {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    let Ok(dir) = marker_dir(ws_path) else {
+        return false;
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let Ok(fd) = openat(&dir, TASK_DONE_FILE, flags, Mode::empty()) else {
+        return false;
+    };
+    let mut value = Vec::new();
+    std::fs::File::from(fd)
+        .take(65)
+        .read_to_end(&mut value)
+        .is_ok()
+        && value == digest.as_bytes()
+}
+
+fn write_done_marker(ws_path: &str, digest: &str) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
+    use std::io::Write;
+    let dir = marker_dir(ws_path)?;
+    as_dir_owner(&dir, || {
+        match unlinkat(&dir, TASK_DONE_FILE, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+        let file = openat(&dir, TASK_DONE_FILE, flags, Mode::from_raw_mode(0o644))?;
+        std::fs::File::from(file).write_all(digest.as_bytes())
+    })
 }
 
 fn task_workspace_path(task: &Task) -> &str {
@@ -565,33 +744,37 @@ fn task_workspace_path(task: &Task) -> &str {
 
 #[allow(clippy::too_many_arguments)]
 async fn supervise(
-    _server: &Server,
+    server: &Server,
     cfg: &mut Config,
-    spec: &TaskSpec,
+    task: &Task,
     workspace: Option<&Workspace>,
     ws_path: &str,
     ws_name: &str,
     metadata_url: &str,
     task_env: &[(String, String)],
+    setup_env: &[(String, String)],
     drop: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), String> {
+    let default_spec = TaskSpec::default();
+    let spec = task.spec.as_ref().unwrap_or(&default_spec);
     let ax_dir = cfg
         .ax_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
-    setup_workspace(workspace, ws_path, &ax_dir)
+    setup_workspace_with_env(workspace, ws_path, &ax_dir, setup_env)
         .await
         .map_err(|e| format!("setting up workspace {ws_name:?}: {e}"))?;
-    _server.set_workspace_ready(true);
-    _server.set_workspace_check_ready(true);
+    if drop {
+        handoff_workspace(ws_path);
+    }
+    server.set_workspace_ready(true);
     tracing::info!(path = ws_path, "workspace maiden run setup marked ready");
 
     let on_exit = cfg.on_command_exit.take();
-    let task = cfg.task.clone().unwrap_or_default();
     let mut command = spec.commands.clone();
     let launched = command.is_empty();
-    let files = write_launcher_files(cfg.run_dir.as_deref(), ws_path, &task, workspace);
+    let files = write_launcher_files(cfg.run_dir.as_deref(), ws_path, task, workspace);
     let mut file_env = Vec::new();
     match files {
         Err(e) if launched && !spec.goal.as_ref().is_none_or(|g| g.text.is_empty()) => {
@@ -601,12 +784,20 @@ async fn supervise(
             tracing::warn!(error = %e, "failed to write the launcher contract files; the command runs without them")
         }
         Ok(files) => {
+            if task_done(ws_path, &files.digest) {
+                std::mem::drop(on_exit);
+                tracing::info!("task already completed for this task and input");
+                server.set_workspace_check_ready(true);
+                server.finish_task_push(Ok(()));
+                shutdown.await;
+                return Ok(());
+            }
             if launched {
                 let launcher = cfg
                     .launcher_path
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(DEFAULT_LAUNCHER_PATH));
-                command = launcher_command(&launcher, ws_path, &task, &files).unwrap_or_default();
+                command = launcher_command(&launcher, task).unwrap_or_default();
                 if !command.is_empty() {
                     file_env = files.env.clone();
                 }
@@ -614,18 +805,20 @@ async fn supervise(
                 file_env = files.env.clone();
             }
             if command.is_empty() {
-                let _ = shutdown.await;
+                server.set_workspace_check_ready(true);
+                server.finish_task_push(Ok(()));
+                shutdown.await;
                 return Ok(());
             }
-            let done = files;
             return run_command(
+                server,
                 &command,
                 ws_path,
                 metadata_url,
                 task_env,
                 &file_env,
                 drop,
-                launched.then_some(done),
+                Some(files.digest),
                 on_exit,
                 shutdown,
             )
@@ -634,10 +827,13 @@ async fn supervise(
         }
     }
     if command.is_empty() {
-        let _ = shutdown.await;
+        server.set_workspace_check_ready(true);
+        server.finish_task_push(Ok(()));
+        shutdown.await;
         return Ok(());
     }
     run_command(
+        server,
         &command,
         ws_path,
         metadata_url,
@@ -654,13 +850,14 @@ async fn supervise(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_command(
+    server: &Server,
     command: &[String],
     ws_path: &str,
     metadata_url: &str,
     task_env: &[(String, String)],
     file_env: &[(String, String)],
     drop: bool,
-    launched_files: Option<LauncherFiles>,
+    completion_digest: Option<String>,
     on_exit: Option<Box<dyn FnOnce(CommandExit) + Send + Sync>>,
     shutdown: impl Future<Output = ()>,
 ) -> Result<ExitStatus, String> {
@@ -680,15 +877,27 @@ async fn run_command(
         // started.
         .process_group(0);
     if drop {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(ws_path, std::fs::Permissions::from_mode(0o777));
-        cmd.uid(1000).gid(1000);
+        use rustix::fs::fchown;
+        use rustix::process::{Gid, Uid};
+        // The launcher contract can create .ax after workspace setup.
+        if let Ok(dir) = marker_dir(ws_path)
+            && let Err(error) = fchown(
+                &dir,
+                Some(Uid::from_raw(TASK_UID)),
+                Some(Gid::from_raw(TASK_GID)),
+            )
+        {
+            tracing::warn!(path = ws_path, %error, "failed to hand .ax ownership to the task user");
+        }
+        cmd.uid(TASK_UID).gid(TASK_GID);
     }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("starting task command {command:?}: {e}"))?;
     let pid = child.id().map_or(0, |p| p as i32);
     tracing::info!(pid, ?command, "started task command");
+    server.set_workspace_check_ready(true);
+    server.finish_task_push(Ok(()));
 
     let mut shutdown = std::pin::pin!(shutdown);
     let mut on_exit = on_exit;
@@ -696,12 +905,13 @@ async fn run_command(
     tokio::select! {
         result = child.wait() => {
             status = result.map_err(|e| e.to_string())?;
-            report_exit(pid, Ok(status), on_exit.take());
-            if let Some(files) = &launched_files
-                && status.success()
+            if status.success()
+                && let Some(digest) = completion_digest
+                && let Err(error) = write_done_marker(ws_path, &digest)
             {
-                mark_launcher_done(ws_path, files);
+                tracing::warn!(path = ws_path, %error, "failed to record task completion");
             }
+            report_exit(pid, Ok(status), on_exit.take());
             shutdown.await;
         }
         _ = &mut shutdown => {

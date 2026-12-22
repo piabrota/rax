@@ -9,14 +9,21 @@ use rax_api::v1alpha1::ax_server::AxServer;
 use tonic::service::Routes;
 use tower::ServiceExt;
 
-use crate::AxService;
+use crate::{AxService, agent::AgentService};
 
 /// Routes gRPC requests to the AX service and answers `GET /healthz` with
 /// `200 ok`. Every other HTTP request gets 404.
 pub fn router(service: AxService) -> Router {
-    let grpc = Routes::new(AxServer::new(service))
-        .prepare()
-        .into_axum_router();
+    router_with_agent(service, None)
+}
+
+pub fn router_with_agent(service: AxService, agent: Option<AgentService>) -> Router {
+    let mut routes = Routes::new(AxServer::new(service));
+    if let Some(agent) = agent {
+        routes = routes
+            .add_service(rax_api::v1alpha1::agent_service_server::AgentServiceServer::new(agent));
+    }
+    let grpc = routes.prepare().into_axum_router();
     Router::new()
         .route("/healthz", get(|| async { "ok\n" }))
         .fallback(move |req: Request| async move {
