@@ -30,3 +30,6 @@ pbjson-build.workspace = true
 prost-build.workspace = true
 protox.workspace = true
 tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
