@@ -237,6 +237,10 @@ checks, missing-actor handling, synchronous runner pushes, task completion
 markers and PostgreSQL migrations. Scripts using `rax apply` must switch to
 `rax create`. RAX also implements AgentService and its session harness in Rust.
 
+AX commit `f372704` adds the [research loop](examples/research-loop/README.md).
+The RAX version uses `rax` to run workers and score their bin-packing solvers
+in separate tasks.
+
 RAX ships native `local`, `install`, and `uninstall` commands alongside
 the existing `hack/local` scripts. The CLI's `ctx` lists and switches contexts,
 and `promote` copies a task to another cluster.
