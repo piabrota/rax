@@ -357,9 +357,9 @@ async fn run_pushed(
                 setup_path,
             );
             match setup_workspace_with_env(ws.as_ref(), setup_path, &ax_dir, &setup_env).await {
-                Ok(_) => {
+                Ok(setup) => {
                     if drop {
-                        handoff_workspace(setup_path);
+                        handoff_workspace(setup_path, setup.is_maiden_run);
                     }
                     server.set_workspace_check_ready(true);
                     server.finish_setup_push(Ok(()));
@@ -629,12 +629,37 @@ const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
     .union(rustix::fs::OFlags::NOFOLLOW)
     .union(rustix::fs::OFlags::CLOEXEC);
 
-fn handoff_workspace(ws_path: &str) {
+fn handoff_workspace(ws_path: &str, maiden: bool) {
     use rustix::fs::{Mode, open};
-    let result = open(ws_path, DIRECTORY_FLAGS, Mode::empty()).and_then(|dir| handoff_tree(&dir));
+    let result = open(ws_path, DIRECTORY_FLAGS, Mode::empty())
+        .and_then(|dir| handoff_if_needed(&dir, maiden, TASK_UID, TASK_GID, handoff_tree));
     if let Err(error) = result {
         tracing::warn!(path = ws_path, %error, "failed to hand workspace ownership to the task user");
     }
+}
+
+fn handoff_if_needed(
+    dir: &std::os::fd::OwnedFd,
+    maiden: bool,
+    uid: u32,
+    gid: u32,
+    walk: impl FnOnce(&std::os::fd::OwnedFd) -> rustix::io::Result<()>,
+) -> rustix::io::Result<()> {
+    let stat = rustix::fs::fstat(dir)?;
+    let owned = stat.st_uid == uid && stat.st_gid == gid;
+    if owned && !maiden {
+        return Ok(());
+    }
+    // Mark an already-owned root incomplete until the bottom-up walk
+    // succeeds. A failed walk will then be retried on resume.
+    if owned {
+        rustix::fs::fchown(
+            dir,
+            Some(rustix::process::geteuid()),
+            Some(rustix::process::getegid()),
+        )?;
+    }
+    walk(dir)
 }
 
 fn handoff_tree(dir: &std::os::fd::OwnedFd) -> rustix::io::Result<()> {
@@ -762,11 +787,11 @@ async fn supervise(
         .ax_dir
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_AX_DIR));
-    setup_workspace_with_env(workspace, ws_path, &ax_dir, setup_env)
+    let setup = setup_workspace_with_env(workspace, ws_path, &ax_dir, setup_env)
         .await
         .map_err(|e| format!("setting up workspace {ws_name:?}: {e}"))?;
     if drop {
-        handoff_workspace(ws_path);
+        handoff_workspace(ws_path, setup.is_maiden_run);
     }
     server.set_workspace_ready(true);
     tracing::info!(path = ws_path, "workspace maiden run setup marked ready");
@@ -977,5 +1002,33 @@ fn signal_name(sig: i32) -> String {
         libc::SIGKILL => "killed".into(),
         libc::SIGINT => "interrupt".into(),
         other => format!("signal {other}"),
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use rustix::fs::{Mode, fstat, open};
+
+    #[test]
+    fn handoff_skips_only_owned_resumes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = open(tmp.path(), DIRECTORY_FLAGS, Mode::empty()).unwrap();
+        let stat = fstat(&root).unwrap();
+        let (uid, gid) = (stat.st_uid, stat.st_gid);
+        for (maiden, user, group, should_walk) in [
+            (false, uid, gid, false),
+            (true, uid, gid, true),
+            (false, uid ^ 1, gid, true),
+            (false, uid, gid ^ 1, true),
+        ] {
+            let mut walked = false;
+            handoff_if_needed(&root, maiden, user, group, |_| {
+                walked = true;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(walked, should_walk);
+        }
     }
 }

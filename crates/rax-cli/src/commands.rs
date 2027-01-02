@@ -9,7 +9,7 @@ use rax_api::v1alpha1::{
 };
 use rax_api::{
     KIND_GATEWAY, KIND_MODEL, KIND_TASK, KIND_WORKSPACE, Manifest, format_task_state, from_yaml,
-    to_yaml,
+    to_json,
 };
 use rax_guest::client::go_status;
 use rax_guest::proto::Signal;
@@ -195,7 +195,6 @@ pub async fn run_create(
         .await?
         .ok_or("missing required flag: -f <file>")?;
     let mut client = client(server)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
     // Manifests are parsed here and sent one resource at a time through the
     // typed RPCs; the server never sees raw YAML.
     for (i, doc) in split_documents(&data).into_iter().enumerate() {
@@ -206,8 +205,8 @@ pub async fn run_create(
         } else {
             serde_yaml_ng::from_str(&doc).map_err(|e| format!("decoding document {index}: {e}"))?
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        let (kind, name) = create_document(&mut client, &doc, &parsed, atespace, left)
+        let timeout = Duration::from_secs(30);
+        let (kind, name) = create_document(&mut client, &doc, &parsed, atespace, timeout)
             .await
             .map_err(|e| format!("creating document {index}: {e}"))?;
         println!("{}.ax.io/{name} created", kind.to_lowercase());
@@ -336,195 +335,178 @@ pub(crate) fn age_of(meta: &Option<ObjectMeta>) -> String {
         .map_or_else(|| "<unknown>".into(), format_age)
 }
 
-fn print_yaml<T: Manifest>(m: &T) -> Result<(), Error> {
-    print!("{}", to_yaml(m).map_err(|e| e.to_string())?);
+fn print_resources<T: Manifest>(
+    flags: &crate::args::Get<'_>,
+    plural: &str,
+    items: &[T],
+    header: &[&str],
+    row: impl Fn(&T) -> Vec<String>,
+) -> Result<(), Error> {
+    if flags.output == "table" {
+        let mut rows = vec![cells(header)];
+        rows.extend(items.iter().map(row));
+        print!("{}", crate::format::escape(&table(&rows, 3)));
+        return Ok(());
+    }
+    let mut docs = items
+        .iter()
+        .map(to_json)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    let value = if flags.name.is_some() {
+        docs.pop().expect("a successful get returns one resource")
+    } else if docs.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({(plural): docs})
+    };
+    if flags.output == "yaml" {
+        print!(
+            "{}",
+            serde_yaml_ng::to_string(&value).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?
+        );
+    }
     Ok(())
 }
 
-pub async fn run_get(server: &str, atespace: &str, args: &[String]) -> Result<(), Error> {
-    let Some(resource) = args.first().map(|r| r.to_lowercase()) else {
-        return Err(
-            "specify resource to get (e.g. 'rax get tasks' or 'rax get task <name>')".into(),
-        );
-    };
+pub(crate) async fn run_get(
+    server: &str,
+    atespace: &str,
+    flags: crate::args::Get<'_>,
+) -> Result<(), Error> {
     let mut client = client(server)?;
     let t = Duration::from_secs(15);
     let ns = atespace.to_owned();
-    let name = args.get(1).cloned();
-    match (resource.as_str(), name) {
-        ("tasks" | "task", None) => {
-            let tasks = client
-                .list_tasks(req(
-                    api::ListTasksRequest {
-                        atespace: ns,
-                        ..Default::default()
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err("listing tasks"))?
-                .into_inner()
-                .tasks;
-            let mut rows = vec![cells(&["NAME", "ATESPACE", "STATE", "ACTOR", "AGE"])];
-            rows.extend(tasks.iter().map(crate::describe::task_row));
-            print!("{}", table(&rows, 3));
-            Ok(())
-        }
-        ("tasks" | "task", Some(name)) => {
-            let task = client
-                .get_task(req(
-                    api::GetTaskRequest {
-                        atespace: ns,
-                        name: name.clone(),
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err(&format!("getting task {name:?}")))?
-                .into_inner();
-            print_yaml(&task)
-        }
-        ("workspaces" | "workspace", None) => {
-            let mut list = Vec::new();
-            let mut page_token = String::new();
-            loop {
-                let resp = client
-                    .list_workspaces(req(
-                        api::ListWorkspacesRequest {
-                            atespace: ns.clone(),
-                            page_size: 0,
-                            page_token: page_token.clone(),
-                        },
-                        t,
-                    ))
-                    .await
-                    .map_err(status_err("listing workspaces"))?
-                    .into_inner();
-                list.extend(resp.workspaces);
-                if resp.next_page_token.is_empty() {
-                    break;
+    // Every resource uses the same Get/List RPC pair and pagination fields.
+    macro_rules! fetch {
+        ($get:ident, $single:ident, $list:ident, $many:ident, $field:ident, $kind:literal) => {{
+            if let Some(name) = flags.name {
+                vec![
+                    client
+                        .$get(req(
+                            api::$single {
+                                atespace: ns,
+                                name: name.into(),
+                            },
+                            t,
+                        ))
+                        .await
+                        .map_err(status_err(&format!("getting {} {name:?}", $kind)))?
+                        .into_inner(),
+                ]
+            } else {
+                let mut items = Vec::new();
+                let mut page_token = String::new();
+                loop {
+                    let resp = client
+                        .$list(req(
+                            api::$many {
+                                atespace: ns.clone(),
+                                page_size: 0,
+                                page_token,
+                            },
+                            t,
+                        ))
+                        .await
+                        .map_err(status_err(concat!("listing ", stringify!($field))))?
+                        .into_inner();
+                    items.extend(resp.$field);
+                    page_token = resp.next_page_token;
+                    if page_token.is_empty() {
+                        break;
+                    }
                 }
-                page_token = resp.next_page_token;
+                items
             }
-            let mut rows = vec![cells(&[
-                "NAME",
-                "ATESPACE",
-                "PHASE",
-                "GIT-REPOS",
-                "MCP-SERVERS",
-            ])];
-            rows.extend(list.iter().map(crate::describe::workspace_row));
-            print!("{}", table(&rows, 3));
-            Ok(())
+        }};
+    }
+    match flags.resource.to_lowercase().as_str() {
+        "task" | "tasks" => {
+            let items = fetch!(
+                get_task,
+                GetTaskRequest,
+                list_tasks,
+                ListTasksRequest,
+                tasks,
+                "task"
+            );
+            print_resources(
+                &flags,
+                "tasks",
+                &items,
+                &["NAME", "ATESPACE", "STATE", "ACTOR", "AGE"],
+                crate::describe::task_row,
+            )
         }
-        ("workspaces" | "workspace", Some(name)) => {
-            let ws = client
-                .get_workspace(req(
-                    api::GetWorkspaceRequest {
-                        atespace: ns,
-                        name: name.clone(),
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err(&format!("getting workspace {name:?}")))?
-                .into_inner();
-            print_yaml(&ws)
+        "workspace" | "workspaces" => {
+            let items = fetch!(
+                get_workspace,
+                GetWorkspaceRequest,
+                list_workspaces,
+                ListWorkspacesRequest,
+                workspaces,
+                "workspace"
+            );
+            print_resources(
+                &flags,
+                "workspaces",
+                &items,
+                &["NAME", "ATESPACE", "PHASE", "GIT-REPOS", "MCP-SERVERS"],
+                crate::describe::workspace_row,
+            )
         }
-        ("gateways" | "gateway", None) => {
-            let mut list = Vec::new();
-            let mut page_token = String::new();
-            loop {
-                let resp = client
-                    .list_gateways(req(
-                        api::ListGatewaysRequest {
-                            atespace: ns.clone(),
-                            page_size: 0,
-                            page_token: page_token.clone(),
-                        },
-                        t,
-                    ))
-                    .await
-                    .map_err(status_err("listing gateways"))?
-                    .into_inner();
-                list.extend(resp.gateways);
-                if resp.next_page_token.is_empty() {
-                    break;
-                }
-                page_token = resp.next_page_token;
-            }
-            let mut rows = vec![cells(&["NAME", "ATESPACE", "EGRESS-RULES"])];
-            for gw in &list {
-                let rules = gw.spec.as_ref().map_or(0, |s| s.egress.len());
-                let (name, ns) = meta_of(&gw.metadata);
-                rows.push(vec![name.into(), ns.into(), rules.to_string()]);
-            }
-            print!("{}", table(&rows, 3));
-            Ok(())
+        "gateway" | "gateways" => {
+            let items = fetch!(
+                get_gateway,
+                GetGatewayRequest,
+                list_gateways,
+                ListGatewaysRequest,
+                gateways,
+                "gateway"
+            );
+            print_resources(
+                &flags,
+                "gateways",
+                &items,
+                &["NAME", "ATESPACE", "EGRESS-RULES"],
+                |gw| {
+                    let rules = gw.spec.as_ref().map_or(0, |s| s.egress.len());
+                    let (name, ns) = meta_of(&gw.metadata);
+                    vec![name.into(), ns.into(), rules.to_string()]
+                },
+            )
         }
-        ("gateways" | "gateway", Some(name)) => {
-            let gw = client
-                .get_gateway(req(
-                    api::GetGatewayRequest {
-                        atespace: ns,
-                        name: name.clone(),
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err(&format!("getting gateway {name:?}")))?
-                .into_inner();
-            print_yaml(&gw)
+        "model" | "models" => {
+            let items = fetch!(
+                get_model,
+                GetModelRequest,
+                list_models,
+                ListModelsRequest,
+                models,
+                "model"
+            );
+            print_resources(
+                &flags,
+                "models",
+                &items,
+                &["NAME", "ATESPACE", "PROVIDER", "MODEL"],
+                |m| {
+                    let (provider, model) = m
+                        .spec
+                        .as_ref()
+                        .map(|s| (s.provider.clone(), s.model.clone()))
+                        .unwrap_or_default();
+                    let (name, ns) = meta_of(&m.metadata);
+                    vec![name.into(), ns.into(), provider, model]
+                },
+            )
         }
-        ("models" | "model", None) => {
-            let mut list = Vec::new();
-            let mut page_token = String::new();
-            loop {
-                let resp = client
-                    .list_models(req(
-                        api::ListModelsRequest {
-                            atespace: ns.clone(),
-                            page_size: 0,
-                            page_token: page_token.clone(),
-                        },
-                        t,
-                    ))
-                    .await
-                    .map_err(status_err("listing models"))?
-                    .into_inner();
-                list.extend(resp.models);
-                if resp.next_page_token.is_empty() {
-                    break;
-                }
-                page_token = resp.next_page_token;
-            }
-            let mut rows = vec![cells(&["NAME", "ATESPACE", "PROVIDER", "MODEL"])];
-            for m in &list {
-                let (provider, model) =
-                    m.spec.as_ref().map_or((String::new(), String::new()), |s| {
-                        (s.provider.clone(), s.model.clone())
-                    });
-                let (name, ns) = meta_of(&m.metadata);
-                rows.push(vec![name.into(), ns.into(), provider, model]);
-            }
-            print!("{}", table(&rows, 3));
-            Ok(())
-        }
-        ("models" | "model", Some(name)) => {
-            let m = client
-                .get_model(req(
-                    api::GetModelRequest {
-                        atespace: ns,
-                        name: name.clone(),
-                    },
-                    t,
-                ))
-                .await
-                .map_err(status_err(&format!("getting model {name:?}")))?
-                .into_inner();
-            print_yaml(&m)
-        }
-        (other, _) => Err(format!("unknown resource {other:?}")),
+        other => Err(format!("unknown resource {other:?}")),
     }
 }
 
@@ -542,6 +524,9 @@ pub(crate) fn struct_json(
 }
 
 pub async fn run_describe(server: &str, atespace: &str, args: &[String]) -> Result<(), Error> {
+    macro_rules! describe_line {
+        ($($arg:tt)*) => { println!("{}", crate::format::escape(&format!($($arg)*))) };
+    }
     if args.len() < 2 {
         return Err("usage: rax describe <task|workspace|gateway|model> <name>".into());
     }
@@ -564,27 +549,27 @@ pub async fn run_describe(server: &str, atespace: &str, args: &[String]) -> Resu
             .map_err(status_err(&format!("getting model {name:?}")))?
             .into_inner();
         let (n, a) = meta_of(&m.metadata);
-        println!("Name:               {n}");
-        println!("Atespace:           {a}");
+        describe_line!("Name:               {n}");
+        describe_line!("Atespace:           {a}");
         if let Some(spec) = &m.spec {
-            println!("Provider:           {}", spec.provider);
-            println!("Model:              {}", spec.model);
+            describe_line!("Provider:           {}", spec.provider);
+            describe_line!("Model:              {}", spec.model);
             let params = struct_json(&spec.parameters);
             if !params.is_empty() {
-                println!("Parameters:");
+                describe_line!("Parameters:");
                 let mut keys: Vec<_> = params.keys().collect();
                 keys.sort();
                 for k in keys {
-                    println!("  {k}: {}", go_value(&params[k]));
+                    describe_line!("  {k}: {}", go_value(&params[k]));
                 }
             }
             if let Some(key) = &spec.secret_key {
                 if !key.name.is_empty() && !key.key.is_empty() && key.name != key.key {
-                    println!("Secret Key:         {} (key: {})", key.name, key.key);
+                    describe_line!("Secret Key:         {} (key: {})", key.name, key.key);
                 } else if !key.key.is_empty() {
-                    println!("Secret Key:         {}", key.key);
+                    describe_line!("Secret Key:         {}", key.key);
                 } else if !key.name.is_empty() {
-                    println!("Secret Key:         {}", key.name);
+                    describe_line!("Secret Key:         {}", key.name);
                 }
             }
         }
@@ -604,19 +589,19 @@ pub async fn run_describe(server: &str, atespace: &str, args: &[String]) -> Resu
             .map_err(status_err(&format!("getting gateway {name:?}")))?
             .into_inner();
         let (n, a) = meta_of(&gw.metadata);
-        println!("Name:         {n}");
-        println!("Atespace:     {a}");
+        describe_line!("Name:         {n}");
+        describe_line!("Atespace:     {a}");
         if let Some(spec) = gw.spec.as_ref().filter(|s| !s.egress.is_empty()) {
-            println!("Egress Rules:");
+            describe_line!("Egress Rules:");
             for rule in &spec.egress {
                 if let Some(r) = &rule.http {
-                    println!("  - http: {}", r.hostnames.join(", "));
+                    describe_line!("  - http: {}", r.hostnames.join(", "));
                 }
                 if let Some(r) = &rule.https {
-                    println!("  - https: {}", r.hostnames.join(", "));
+                    describe_line!("  - https: {}", r.hostnames.join(", "));
                 }
                 if let Some(r) = &rule.tls_passthrough {
-                    println!("  - tlsPassthrough: {}", r.hostnames.join(", "));
+                    describe_line!("  - tlsPassthrough: {}", r.hostnames.join(", "));
                 }
             }
         }
@@ -635,7 +620,10 @@ pub async fn run_describe(server: &str, atespace: &str, args: &[String]) -> Resu
             .await
             .map_err(status_err(&format!("getting workspace {name:?}")))?
             .into_inner();
-        print!("{}", crate::describe::describe_workspace(&ws));
+        print!(
+            "{}",
+            crate::format::escape(&crate::describe::describe_workspace(&ws))
+        );
         return Ok(());
     }
 
@@ -650,7 +638,10 @@ pub async fn run_describe(server: &str, atespace: &str, args: &[String]) -> Resu
         .await
         .map_err(status_err(&format!("getting task {name:?}")))?
         .into_inner();
-    print!("{}", crate::describe::describe_task(&task));
+    print!(
+        "{}",
+        crate::format::escape(&crate::describe::describe_task(&task))
+    );
     Ok(())
 }
 

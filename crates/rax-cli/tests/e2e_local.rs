@@ -426,7 +426,9 @@ impl Stack {
     }
 
     async fn task(&self, atespace: &str, name: &str) -> Task {
-        let out = self.must(atespace, &["get", "task", name]).await;
+        let out = self
+            .must(atespace, &["get", "task", name, "-o", "yaml"])
+            .await;
         from_yaml(&out).unwrap_or_else(|e| panic!("{e}\n{out}"))
     }
 
@@ -542,7 +544,8 @@ async fn workspace_gateway_and_model_crud() {
     );
     assert_contains(
         "get workspace",
-        &s.must("default", &["get", "workspace", "ws-crud"]).await,
+        &s.must("default", &["get", "workspace", "ws-crud", "-o", "yaml"])
+            .await,
         &["e2e-v1", "local-mcp", "config/settings.json"],
     );
     assert_contains(
@@ -584,7 +587,8 @@ async fn workspace_gateway_and_model_crud() {
     );
     assert_contains(
         "get gateway",
-        &s.must("default", &["get", "gateway", "gw-crud"]).await,
+        &s.must("default", &["get", "gateway", "gw-crud", "-o", "yaml"])
+            .await,
         &["a.example.com"],
     );
     assert_contains(

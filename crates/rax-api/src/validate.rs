@@ -163,8 +163,15 @@ fn validate_setup(
     profile: Option<&Profile>,
 ) -> Result<(), ValidationError> {
     let Some(setup) = setup else { return Ok(()) };
+    let mut destinations = std::collections::HashSet::new();
     for (i, g) in setup.git.iter().enumerate() {
         validate_git_repo(&format!("spec.setup.git[{i}]"), g)?;
+        let dir = g.checkout_dir();
+        if !destinations.insert(dir.clone()) {
+            return Err(ValidationError::new(format!(
+                "spec.setup.git[{i}].dir: duplicate checkout directory {dir:?}"
+            )));
+        }
     }
     for (i, f) in setup.files.iter().enumerate() {
         validate_setup_file(&format!("spec.setup.files[{i}]"), f)?;
@@ -181,6 +188,42 @@ fn validate_setup(
         ));
     }
     Ok(())
+}
+
+impl GitRepo {
+    /// Lexical checkout directory shared by validation and workspace setup.
+    /// The runner must still reject absolute paths and escapes.
+    pub fn checkout_dir(&self) -> String {
+        if !self.dir.is_empty() {
+            return clean_path(&self.dir);
+        }
+        if matches!(self.name.as_str(), "" | "repo" | "origin") {
+            let derived = repo_dir_name(&self.repo);
+            if !derived.is_empty() {
+                return derived;
+            }
+        }
+        if self.name.is_empty() {
+            return "repo".into();
+        }
+        clean_path(&self.name)
+    }
+}
+
+/// The repository name in a git URL or path: `chalk` for
+/// `https://github.com/chalk/chalk.git`.
+pub fn repo_dir_name(url: &str) -> String {
+    let trimmed = url.trim();
+    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+    let name = match trimmed.rfind(['/', ':']) {
+        Some(i) => &trimmed[i + 1..],
+        None => trimmed,
+    };
+    if name == "." || name == ".." {
+        return String::new();
+    }
+    name.to_owned()
 }
 
 fn validate_git_repo(field: &str, g: &GitRepo) -> Result<(), ValidationError> {
@@ -848,6 +891,40 @@ mod tests {
                     "{name}: {e}"
                 ),
             }
+        }
+    }
+
+    #[test]
+    fn checkout_directories_must_be_distinct() {
+        let mut setup = WorkspaceSetup {
+            git: vec![
+                GitRepo {
+                    repo: "https://example.org/a/tools.git".into(),
+                    name: "origin".into(),
+                    ..Default::default()
+                },
+                GitRepo {
+                    repo: "https://example.org/b/tools.git".into(),
+                    dir: ".".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let profile = Profile {
+            image: "build".into(),
+            ..Default::default()
+        };
+        validate_setup(Some(&setup), Some(&profile)).unwrap();
+        for dir in ["", "./tools/", "tmp/../tools"] {
+            setup.git[1].dir = dir.into();
+            let error = validate_setup(Some(&setup), Some(&profile)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("spec.setup.git[1].dir: duplicate"),
+                "{error}"
+            );
         }
     }
 

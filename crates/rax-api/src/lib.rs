@@ -41,9 +41,9 @@ pub use resources::{
 };
 pub use validate::{
     DEFAULT_WORKSPACE_PATH, MAX_ENV_VALUE_SIZE, MAX_NAME_LENGTH, MAX_TASK_CONFIG_SIZE,
-    MAX_TASK_YAML_SIZE, ValidationError, profile_names_image, validate_gateway, validate_model,
-    validate_name, validate_object_meta, validate_task, validate_task_config, validate_task_size,
-    validate_workspace,
+    MAX_TASK_YAML_SIZE, ValidationError, profile_names_image, repo_dir_name, validate_gateway,
+    validate_model, validate_name, validate_object_meta, validate_task, validate_task_config,
+    validate_task_size, validate_workspace,
 };
 pub use yaml::{
     Manifest, YamlError, from_json_lenient, from_yaml, from_yaml_lenient, to_json, to_yaml,

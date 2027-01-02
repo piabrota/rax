@@ -19,12 +19,12 @@ const MARKER_DIR_NAME: &str = ".ax";
 const DEFAULT_SKILLS_SUBDIR: &str = "skills";
 /// How long one `spec.setup.commands` entry may run, so that a hung command
 /// fails setup instead of leaving the workspace unready forever.
-pub const DEFAULT_SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const DEFAULT_SETUP_COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// How much of a failed command's output its error keeps.
 const MAX_COMMAND_OUTPUT_IN_ERROR: usize = 2048;
 
 const DEFAULT_GIT_REF: &str = "main";
-const DEFAULT_REPO_DIR_NAME: &str = "repo";
+pub use rax_api::repo_dir_name;
 const GIT_SUCCESS_LOG: &str = "git-success.log";
 const GIT_ERROR_LOG: &str = "git-error.log";
 const GIT_RETRIES: u32 = 5;
@@ -87,13 +87,20 @@ pub(crate) async fn setup_workspace_with_env(
         tracing::warn!(dir = %ax_dir.display(), error = %e, "creating ax state directory");
     }
 
-    let marker = workspace_marker_path(&target);
-    if marker_linked(&marker) {
-        return Err(linked_marker(&marker));
-    }
-    if marker.exists() {
-        tracing::info!(path = %target.display(), "workspace already initialized; skipping maiden run setup");
-        return Ok(res);
+    // A later git init leaves the original marker under .ax.
+    for marker in [
+        workspace_marker_path(&target),
+        target
+            .join(MARKER_DIR_NAME)
+            .join(INITIALIZED_MARKER_FILENAME),
+    ] {
+        if marker_linked(&marker) {
+            return Err(linked_marker(&marker));
+        }
+        if marker.exists() {
+            tracing::info!(path = %target.display(), "workspace already initialized; skipping maiden run setup");
+            return Ok(res);
+        }
     }
     // A marker from before the marker moved to the workspace volume lives
     // under `ax_dir`. Migrate it, so a container that still has `ax_dir`
@@ -209,19 +216,7 @@ async fn clone_repos(
 /// directory is named after the repository's `name`, unless that is empty or
 /// a placeholder such as `origin`, in which case it comes from the URL.
 pub fn clone_destination(repo: &GitRepo, target: &Path) -> std::io::Result<PathBuf> {
-    let mut rel = repo.dir.clone();
-    if rel.is_empty() {
-        let mut name = repo.name.clone();
-        if name.is_empty() || name == DEFAULT_REPO_DIR_NAME || name == "origin" {
-            let derived = repo_dir_name(&repo.repo);
-            if !derived.is_empty() {
-                name = derived;
-            } else if name.is_empty() {
-                name = DEFAULT_REPO_DIR_NAME.into();
-            }
-        }
-        rel = name;
-    }
+    let rel = repo.checkout_dir();
     if rel == "." {
         return Ok(target.to_owned());
     }
@@ -502,22 +497,6 @@ fn write_state_file(ax_dir: &Path, name: &str, data: &[u8]) {
     }
 }
 
-/// The repository name in a git URL or path: `chalk` for
-/// `https://github.com/chalk/chalk.git`.
-pub fn repo_dir_name(url: &str) -> String {
-    let trimmed = url.trim();
-    let trimmed = trimmed.strip_suffix('/').unwrap_or(trimmed);
-    let trimmed = trimmed.strip_suffix(".git").unwrap_or(trimmed);
-    let name = match trimmed.rfind(['/', ':']) {
-        Some(i) => &trimmed[i + 1..],
-        None => trimmed,
-    };
-    if name == "." || name == ".." {
-        return String::new();
-    }
-    name.to_owned()
-}
-
 /// Writes the inlined files into the workspace. Each path must name a file
 /// within the workspace.
 fn write_files(files: &[File], target: &Path) -> std::io::Result<()> {
@@ -628,6 +607,11 @@ mod tests {
 
         let second = setup_workspace(Some(&ws), target, &state).await.unwrap();
         assert!(!second.is_maiden_run);
+
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        let resumed = setup_workspace(Some(&ws), target, &state).await.unwrap();
+        assert!(!resumed.is_maiden_run);
+        assert!(!workspace_marker_path(tmp.path()).exists());
     }
 
     #[tokio::test]

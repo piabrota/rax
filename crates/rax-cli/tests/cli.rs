@@ -319,9 +319,18 @@ async fn get_resource_aliases() {
             // Get one.
             let (code, out, _) = rax(&env, &["-a", NS, "get", &alias, "target"]);
             assert_eq!(code, 0);
+            assert_eq!(out.lines().count(), 2);
+            assert!(out.lines().nth(1).unwrap().starts_with("target "));
+            let (code, out, _) = rax(&env, &["-a", NS, "get", &alias, "target", "-o", "yaml"]);
+            assert_eq!(code, 0);
             let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
             assert_eq!(doc["metadata"]["name"], "target", "{out}");
             assert_eq!(doc["metadata"]["atespace"], NS, "{out}");
+
+            let (code, out, _) = rax(&env, &["-a", NS, "get", "--output=json", &alias]);
+            assert_eq!(code, 0);
+            let list: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(list[format!("{resource}s")].as_array().unwrap().len(), 2);
 
             // Missing.
             let (code, out, err) = rax(&env, &["-a", NS, "get", &alias, "missing"]);
@@ -503,6 +512,25 @@ fn offline_commands() {
     assert!(err.contains("missing task name"));
     let (code, _, _) = run(&["ssh", "--help"]);
     assert_eq!(code, 0);
+
+    let (code, out, _) = run(&["logs", "--help"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("rax logs <task-name> -f"));
+    for (args, hint) in [
+        (vec!["logs", "demo"], "add -f"),
+        (vec!["logs", "-f"], "missing task name"),
+        (vec!["logs", "-f", "a", "b"], "want one task"),
+        (vec!["logs", "demo", "-f", "-o", "yaml"], "expected: json"),
+        (vec!["get", "tasks", "-o"], "requires a value"),
+        (vec!["get", "tasks", "-o=text"], "unsupported output"),
+    ] {
+        let (code, out, err) = run(&args);
+        assert_eq!(code, 1);
+        assert!(
+            out.is_empty() && err.contains(hint),
+            "{args:?}: {out} {err}"
+        );
+    }
 
     // A saved tunnel shows up in ctx and list, and stop removes it.
     std::fs::create_dir_all(home.path().join("tunnels")).unwrap();
@@ -740,5 +768,116 @@ fn local_status_json_reports_missing_container_engine() {
             .as_str()
             .unwrap()
             .contains("no running")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logs_reports_disabled_server_on_stderr() {
+    let env = serve(Arc::new(MemoryStore::new())).await;
+    let (code, out, err) = rax(&env, &["logs", "--follow", "tasks", "demo", "--json"]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty());
+    assert!(err.contains("--enable-task-logs"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_terminal_output_escapes_controls_but_json_round_trips() {
+    let store = Arc::new(MemoryStore::new());
+    let provider = "cloud\x1b[31m\r";
+    store
+        .save_model(&mut rax_api::v1alpha1::Model {
+            metadata: Some(ObjectMeta {
+                name: "demo".into(),
+                atespace: "default".into(),
+                ..Default::default()
+            }),
+            spec: Some(rax_api::v1alpha1::ModelSpec {
+                provider: provider.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let env = serve(store).await;
+    for command in ["get", "describe"] {
+        let (code, out, err) = rax(&env, &[command, "model", "demo"]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(r"cloud^[[31m\r"), "{out:?}");
+    }
+    let (code, out, err) = rax(&env, &["get", "model", "demo", "-o=json"]);
+    assert_eq!(code, 0, "{err}");
+    let model: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(model["spec"]["provider"], provider);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_tasks_joins_pages_before_encoding() {
+    let store = Arc::new(MemoryStore::new());
+    for index in 0..51 {
+        store
+            .save_task(&mut Task {
+                metadata: Some(ObjectMeta {
+                    name: format!("demo-{index}"),
+                    atespace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    let env = serve(store).await;
+    let (code, out, err) = rax(&env, &["get", "tasks", "-o", "json"]);
+    assert_eq!(code, 0, "{err}");
+    let list: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(list["tasks"].as_array().unwrap().len(), 51);
+    assert!(list.get("nextPageToken").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_commands_share_one_port_forward() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = serve(Arc::new(MemoryStore::new())).await;
+    let home = env.home.path();
+    let kubectl = home.join("kubectl");
+    // Point kubectl's readiness announcement at the in-process server.
+    std::fs::write(
+        &kubectl,
+        r#"#!/bin/sh
+echo started >> "$AX_HOME/starts"
+sleep 0.2
+echo "Forwarding from $TEST_ADDR -> 8080"
+exec sleep 15
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rax"))
+            .args(args)
+            .env("KUBECONTEXT", "shared")
+            .env("AX_HOME", home)
+            .env("TEST_ADDR", &env.addr)
+            .env("PATH", format!("{}:/bin:/usr/bin", home.display()))
+            .env_remove("AX_SERVER")
+            .output()
+            .unwrap()
+    };
+    let outputs = std::thread::scope(|s| {
+        let children: Vec<_> = (0..3).map(|_| s.spawn(|| run(&["get", "tasks"]))).collect();
+        children
+            .into_iter()
+            .map(|c| c.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let stop = run(&["tunnel", "stop", "shared"]);
+    for output in outputs {
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert!(stop.status.success(), "{stop:?}");
+    assert_eq!(
+        std::fs::read_to_string(home.join("starts")).unwrap(),
+        "started\n"
     );
 }

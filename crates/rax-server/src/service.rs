@@ -46,6 +46,7 @@ pub struct ServerOptions {
 /// through the [`Ax`] trait.
 #[derive(Clone)]
 pub struct AxService {
+    logs: Option<Arc<crate::task_logs::TaskLogs>>,
     tasks: Tasks,
     resources: Arc<dyn ResourceStore>,
     locker: Arc<dyn Locker>,
@@ -125,8 +126,13 @@ fn page_of<T>(items: Vec<T>, atespace: &str, offset: i64, size: i64) -> (Vec<T>,
 }
 
 impl AxService {
+    pub fn with_task_logs(mut self, logs: crate::task_logs::TaskLogs) -> Self {
+        self.logs = Some(Arc::new(logs));
+        self
+    }
     pub fn new(store: Arc<dyn Store>, opts: ServerOptions) -> Self {
         Self {
+            logs: None,
             tasks: Tasks::new(store.clone(), opts.actors),
             resources: store,
             locker: opts.locker.unwrap_or_else(|| Arc::new(MemoryLocker::new())),
@@ -935,7 +941,7 @@ fn default_metadata(meta: Option<ObjectMeta>) -> ObjectMeta {
 
 /// Maps a Substrate error to the status the caller sees: Unavailable when it
 /// is worth retrying, Internal otherwise.
-fn substrate_error(context: &str, e: &Status) -> Status {
+pub(crate) fn substrate_error(context: &str, e: &Status) -> Status {
     let msg = format!("{context}: {}", e.message());
     if e.code() == tonic::Code::FailedPrecondition {
         Status::failed_precondition(msg)
@@ -969,6 +975,28 @@ async fn rpc<Req, T>(
 
 #[tonic::async_trait]
 impl Ax for AxService {
+    type StreamTaskLogsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<api::StreamTaskLogsResponse, Status>>;
+
+    async fn stream_task_logs(
+        &self,
+        r: Request<api::StreamTaskLogsRequest>,
+    ) -> Result<Response<Self::StreamTaskLogsStream>, Status> {
+        let logs = self.logs.as_ref().ok_or_else(|| {
+            Status::unimplemented("task log streaming is not enabled on this server")
+        })?;
+        let permit = logs.acquire()?;
+        let req = r.into_inner();
+        let space = atespace_or_default(&req.atespace);
+        self.tasks
+            .get_stored(&space, &req.name)
+            .await
+            .map_err(read_error("task", &req.name, &space))?;
+        logs.clone()
+            .start(space, req.name, permit)
+            .await
+            .map(Response::new)
+    }
     async fn get_task(&self, r: Request<api::GetTaskRequest>) -> Result<Response<Task>, Status> {
         rpc("GetTask", &r, self.get_task(r.get_ref().clone()))
             .await

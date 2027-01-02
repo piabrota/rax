@@ -11,9 +11,11 @@ pub mod agent;
 pub mod axattr;
 pub mod controller;
 mod http;
+pub mod log_source;
 pub mod pods;
 pub mod profile;
 mod service;
+pub mod task_logs;
 mod tasks;
 pub mod telemetry;
 

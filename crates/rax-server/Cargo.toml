@@ -11,6 +11,7 @@ name = "rax-server"
 path = "src/main.rs"
 
 [dependencies]
+reqwest = { workspace = true, features = ["http2"] }
 async-trait.workspace = true
 base64 = "0.22"
 serde.workspace = true
@@ -30,7 +31,7 @@ rax-otelenv.workspace = true
 rax-store.workspace = true
 rax-substrate.workspace = true
 rustls.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
