@@ -47,3 +47,25 @@ jobs:
       - uses: cachix/install-nix-action@v31
       - run: nix flake check --no-update-lock-file --print-build-logs
       - run: nix run nixpkgs#nixpkgs-fmt -- --check flake.nix drawings/*.nix
+
+  local-node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CONTAINER_CLI: docker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@1544676c07bb3570fcb70166beaa07c4528fd4aa
+        with:
+          install_only: true
+      - name: Build and boot the preloaded Kind node
+        run: |
+          image="$(hack/build-local-node-image.sh)"
+          test "$image" = "$(hack/build-local-node-image.sh --print-name)"
+          kind create cluster --name rax-preload --image "$image" --wait 180s
+          docker exec rax-preload-control-plane ctr -n k8s.io images ls -q > "$RUNNER_TEMP/images"
+          grep -F 'docker.io/library/postgres:17-alpine' "$RUNNER_TEMP/images"
+          grep -F 'ghcr.io/agent-substrate/substrate/' "$RUNNER_TEMP/images"
+          docker exec rax-preload-control-plane sh -ec 'test -n "$(ls /var/lib/ate/sandbox-asset-cache/entries)"'
+      - if: always()
+        run: kind delete cluster --name rax-preload

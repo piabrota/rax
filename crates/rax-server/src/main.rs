@@ -18,6 +18,14 @@ use rax_substrate::ClientOptions;
 #[derive(Parser, Debug)]
 #[command(version, about)]
 struct Args {
+    /// Read live worker pod logs for trusted clients (experimental, requires RBAC).
+    #[arg(long)]
+    enable_task_logs: bool,
+    #[arg(long, default_value_t = 64)]
+    max_task_log_streams: usize,
+    /// Comma-separated worker namespaces. Empty permits all allowed by RBAC.
+    #[arg(long, default_value = "")]
+    task_logs_namespaces: String,
     /// Listen address. Like Go, `:8080` listens on every interface.
     #[arg(long, env = "ADDR", default_value = "0.0.0.0:8080")]
     addr: String,
@@ -233,9 +241,31 @@ async fn run(args: Args, tel: &telemetry::Providers) -> Result<(), Box<dyn std::
     ));
     let reconciler = reconciler.with_workspaces(workspaces.clone(), store.clone());
     opts.reconciler = Some(Arc::new(reconciler));
-    opts.actors = Some(Arc::new(SubstrateActors::new(client)));
+    opts.actors = Some(Arc::new(SubstrateActors::new(client.clone())));
     opts.workspaces = Some(workspaces);
-    let service = AxService::new(store.clone(), opts);
+    let mut service = AxService::new(store.clone(), opts);
+    if args.enable_task_logs {
+        let limit = args.max_task_log_streams;
+        if !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit) {
+            return Err("invalid --max-task-log-streams".into());
+        }
+        let namespaces = args
+            .task_logs_namespaces
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if let Some(source) = rax_server::log_source::PodLogs::in_cluster(namespaces)? {
+            service = service.with_task_logs(rax_server::task_logs::TaskLogs::new(
+                client,
+                Arc::new(source),
+                limit,
+            ));
+        } else {
+            tracing::warn!("task logs require an in-cluster server");
+        }
+    }
     let agent = rax_server::agent::AgentService::new(
         store,
         locker,

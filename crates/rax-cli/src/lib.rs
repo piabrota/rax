@@ -6,6 +6,7 @@ pub mod commands;
 pub mod describe;
 pub mod format;
 mod installer;
+mod logs;
 pub mod router_tls;
 pub mod trace;
 pub mod tunnel;
@@ -29,6 +30,8 @@ Available Commands:
   get gateway <name>      Get a specific gateway
   get models              List models
   get model <name>        Get a specific model
+                          (get prints a table; -o json or -o yaml prints every field)
+  logs <task-name> -f     Follow live output (-o json for one JSON object per line)
   describe task <name>    Show detailed information about a task
   describe workspace <name> Show detailed information about a workspace
   describe gateway <name> Show detailed information about a gateway
@@ -69,12 +72,26 @@ pub fn run(argv: Vec<String>) -> i32 {
         return 1;
     }
     let fail = |e: Error| {
-        eprintln!("Error: {e}");
+        eprintln!("Error: {}", format::escape(&e));
         1
     };
 
-    // Commands that need no server.
+    let mut get = None;
+    let mut logs = None;
+    // Validate usage before resolving the server.
     match opts.cmd.as_str() {
+        "get" => match args::parse_get(&opts.args) {
+            Ok(flags) => get = Some(flags),
+            Err(e) => return fail(e),
+        },
+        "logs" => match logs::parse(&opts.args) {
+            Ok(Some(flags)) => logs = Some(flags),
+            Ok(None) => {
+                println!("{}\n{}", logs::USAGE, logs::HELP);
+                return 0;
+            }
+            Err(e) => return fail(format!("{e}\n{}", logs::USAGE)),
+        },
         "version" => {
             println!("rax version {} (API v1alpha1)", version::string());
             return 0;
@@ -123,7 +140,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
 
     let known = [
-        "create", "get", "describe", "suspend", "resume", "promote", "delete", "ssh",
+        "create", "get", "logs", "describe", "suspend", "resume", "promote", "delete", "ssh",
     ];
     if !known.contains(&opts.cmd.as_str()) {
         eprintln!("unknown command: {}", opts.cmd);
@@ -166,7 +183,8 @@ pub fn run(argv: Vec<String>) -> i32 {
                 let flag = opts.atespace_explicit.then_some(atespace.as_str());
                 commands::run_create(&server, flag, &opts.args).await
             }
-            "get" => commands::run_get(&server, &atespace, &opts.args).await,
+            "get" => commands::run_get(&server, &atespace, get.unwrap()).await,
+            "logs" => logs::run(&server, &atespace, logs.unwrap()).await,
             "describe" => commands::run_describe(&server, &atespace, &opts.args).await,
             "suspend" => commands::run_suspend(&server, &atespace, &opts.args).await,
             "resume" => commands::run_resume(&server, &atespace, &opts.args).await,

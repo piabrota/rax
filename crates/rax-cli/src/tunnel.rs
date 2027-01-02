@@ -136,7 +136,7 @@ pub fn list_tunnels() -> Result<Vec<TunnelInfo>, String> {
         .collect())
 }
 
-/// Whether `127.0.0.1:<port>/healthz` answers 200 within 400ms.
+/// Whether `127.0.0.1:<port>/healthz` answers 200 within two seconds.
 pub fn is_tunnel_healthy(port: u16) -> bool {
     if port == 0 {
         return false;
@@ -144,7 +144,7 @@ pub fn is_tunnel_healthy(port: u16) -> bool {
     http_get_status(
         SocketAddr::from(([127, 0, 0, 1], port)),
         "/healthz",
-        Duration::from_millis(400),
+        Duration::from_secs(2),
     ) == Some(200)
 }
 
@@ -259,17 +259,44 @@ pub fn ensure_server_url(mut opts: Options) -> Result<String, String> {
         opts.port = 8080;
     }
 
-    if let Ok(existing) = get_tunnel(&context) {
-        // Tunnels saved before namespace and service were recorded match any.
-        let same_target = (existing.namespace.is_empty() || existing.namespace == opts.namespace)
-            && (existing.service.is_empty() || existing.service == opts.service);
-        if same_target && is_tunnel_healthy(existing.port) {
-            return Ok(format!("http://127.0.0.1:{}", existing.port));
+    // Recheck state under the lock so simultaneous callers share a single
+    // port-forward. Closing the file releases the lock on every exit path.
+    let dir = tunnel_dir().map_err(|e| format!("creating tunnel directory: {e}"))?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{}.lock", sanitize_context(&context))))
+        .map_err(|e| format!("opening tunnel lock: {e}"))?;
+    loop {
+        use std::os::fd::AsRawFd;
+        // SAFETY: lock owns the descriptor for the duration of this call.
+        let owned = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if !owned {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::WouldBlock {
+                return Err(format!("locking tunnel: {err}"));
+            }
         }
-        stop_tunnel(&existing);
+        // Healthy tunnels can serve callers concurrently during a slow probe.
+        if let Ok(existing) = get_tunnel(&context) {
+            let same_target = (existing.namespace.is_empty()
+                || existing.namespace == opts.namespace)
+                && (existing.service.is_empty() || existing.service == opts.service);
+            if same_target && is_tunnel_healthy(existing.port) {
+                return Ok(format!("http://127.0.0.1:{}", existing.port));
+            }
+            if owned {
+                stop_tunnel(&existing);
+            }
+        }
+        if owned {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 
-    let dir = tunnel_dir().map_err(|e| format!("creating tunnel directory: {e}"))?;
     let log_path = dir.join(format!("{}.log", sanitize_context(&context)));
     let log = std::fs::File::create(&log_path).map_err(|e| format!("opening tunnel log: {e}"))?;
     let target = if opts.target.is_empty() {
@@ -289,6 +316,12 @@ pub fn ensure_server_url(mut opts: Options) -> Result<String, String> {
         .spawn()
         .map_err(|e| format!("spawning kubectl port-forward for context {context:?}: {e}"))?;
     let pid = child.id();
+    let kill_group = |child: &mut Child| {
+        // kubectl may be a wrapper. Its children share the group created above.
+        // SAFETY: the unreaped child still owns this process group ID.
+        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        let _ = child.wait();
+    };
     let read_log = || {
         std::fs::read_to_string(&log_path)
             .unwrap_or_default()
@@ -317,7 +350,7 @@ pub fn ensure_server_url(mut opts: Options) -> Result<String, String> {
         }
     }
     if local_port == 0 {
-        let _ = child.kill();
+        kill_group(&mut child);
         return Err(format!(
             "timeout waiting for kubectl port-forward on context {context:?}: {}",
             read_log()
@@ -334,7 +367,7 @@ pub fn ensure_server_url(mut opts: Options) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(100));
     }
     if !healthy {
-        let _ = child.kill();
+        kill_group(&mut child);
         return Err(format!(
             "tunnel started on port {local_port} but health check failed for context {context:?}"
         ));
@@ -475,6 +508,22 @@ mod tests {
         ] {
             assert_eq!(sanitize_context(input), want);
         }
+    }
+
+    #[test]
+    fn a_slow_health_response_keeps_the_tunnel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&socket).read_line(&mut request).unwrap();
+            assert!(request.starts_with("GET /healthz "));
+            std::thread::sleep(Duration::from_millis(500));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        });
+        assert!(is_tunnel_healthy(port));
+        server.join().unwrap();
     }
 
     #[test]

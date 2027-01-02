@@ -37,7 +37,7 @@ The port lands in four steps, each its own pull request:
 | `crates/rax-guest` | Substrate's `env/guest`, `internal/guest` | The guest data plane inside each task (process and filesystem services, which `ssh` uses) and its client |
 | `crates/rax-task-runner` | `runner`, `internal/metadata`, `internal/workspace`, `cmd/ax-runner` | The process inside every task container: the pushed-work endpoints, workspace setup, the launcher contract, the probe, metadata and guest server, and the supervised task command |
 | `crates/rax-claude-code-runner` | `cmd/runners/claude-code-runner` | A task runner that turns `spec.config` into a headless `claude --print` session; the runner of the Claude Code image (`Dockerfile.claude-code`) |
-| `crates/rax-cli` | `cmd/ax`, `internal/tunnel` | The `rax` CLI: `create`, `get`, `describe`, `suspend`, `resume`, `promote`, `delete`, `ssh`, `ctx`, `tunnel`, `version`, with kubectl tunnels, router mTLS and `--trace` |
+| `crates/rax-cli` | `cmd/ax`, `internal/tunnel` | The `rax` CLI: `create`, `get`, `describe`, `suspend`, `resume`, `promote`, `delete`, `logs`, `ssh`, `ctx`, `tunnel`, `version`, with kubectl tunnels, router mTLS and `--trace` |
 
 The PostgreSQL store uses AX's schema and the same protobuf JSON documents,
 so RAX and AX can read each other's records.
@@ -92,6 +92,44 @@ current Kubernetes context, as `ax` does. `--trace` traces the command and
 prints its trace ID to stderr; its RPCs send a sampled W3C `traceparent`, and
 the spans are exported over OTLP when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 ([CLI traces](docs/observability.md#cli-traces)).
+
+### Resource output and live logs
+
+As of AX commit `d85f9e5`, `rax get` prints a table even for a single resource.
+Use `rax get task my-task -o yaml` or `rax get tasks -o json` for full records.
+Each document in a multi-document create gets its own 30-second RPC timeout.
+Workspace setup commands have 30 minutes each. Git checkouts in a Workspace
+must resolve to distinct directories.
+
+`rax logs my-task -f` follows a running task without resuming it. Add
+`-o json` for one record per line with the container and host timestamp.
+Plain output is untrusted task text and can contain terminal control sequences.
+The stream has no history, ends when the actor stops, and may miss lines
+during a disconnect or worker move. If the actor is replaced, start a new stream.
+
+**Enable only for trusted clients.** The experimental server feature is off
+by default. In a Substrate cluster, check the service account and namespace in
+[the optional RoleBinding](deploy/task-logs-rbac.yaml) before applying it with
+`kubectl apply -n ate-workers -f deploy/task-logs-rbac.yaml`. This grants the
+server access to **all pod logs** in that namespace. Worker labels filter
+output by actor UID, but they do not provide tenant authorization. Logs can
+contain secrets. Keep the API private and restrict who can reach it.
+
+Start `rax-server` with `--enable-task-logs --task-logs-namespaces=ate-workers`.
+The namespace list accepts commas and defaults to all namespaces allowed by
+RBAC. The per-server limit is `--max-task-log-streams=64`. Monitor
+`ax.task.logs.active_streams` and `ax.task.logs.dropped_lines` for open streams
+and oversized worker lines.
+
+### Preloaded Kind nodes
+
+Run `hack/build-local-node-image.sh --print-name` to see the content-based
+tag. To build locally, set `AX_NODE_IMAGE="$(hack/build-local-node-image.sh)"`
+and export it before `rax local start`. The build uses a privileged container
+and downloads the pinned Substrate images and gVisor assets. It leaves the
+server and runner images separate. For publishing, set `NODE_IMAGE_REPO`
+and `PUSH=true` on each architecture, then run the script with `--merge`
+once to publish the multi-architecture manifest.
 
 ## The task-runner image
 

@@ -122,6 +122,10 @@ pub fn sorted(v: &Value) -> Value {
     }
 }
 
+pub(crate) fn escape(text: &str) -> String {
+    text.replace('\x1b', "^[").replace('\r', "\\r")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

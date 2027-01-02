@@ -144,6 +144,52 @@ pub fn parse_ssh_args(args: &[String]) -> Result<SshArgs, Error> {
     })
 }
 
+pub(crate) fn output_value<'a>(
+    flag: &'a str,
+    args: &mut impl Iterator<Item = &'a str>,
+) -> Result<&'a str, Error> {
+    match flag.split_once('=') {
+        Some(("-o" | "--output", value)) => Ok(value),
+        None if matches!(flag, "-o" | "--output") => args
+            .next()
+            .ok_or_else(|| format!("{flag} requires a value")),
+        _ => Err(format!("unknown flag {flag:?}")),
+    }
+}
+
+pub(crate) struct Get<'a> {
+    pub resource: &'a str,
+    pub name: Option<&'a str>,
+    pub output: &'a str,
+}
+
+pub(crate) fn parse_get(args: &[String]) -> Result<Get<'_>, Error> {
+    let mut names = Vec::new();
+    let mut output = "table";
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg.starts_with('-') {
+            output = output_value(arg, &mut args)?;
+            if !matches!(output, "table" | "json" | "yaml") {
+                return Err(format!(
+                    "unsupported output format {output:?} (expected: table, json, yaml)"
+                ));
+            }
+        } else {
+            names.push(arg);
+        }
+    }
+    let resource = names
+        .first()
+        .copied()
+        .ok_or("specify resource to get (e.g. 'rax get tasks' or 'rax get task <name>')")?;
+    Ok(Get {
+        resource,
+        name: names.get(1).copied(),
+        output,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

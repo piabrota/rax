@@ -255,6 +255,14 @@ async fn grpc_round_trip() {
     assert!(!created.metadata.as_ref().unwrap().uid.is_empty());
     let got = c.get_task(get("round-trip")).await.unwrap().into_inner();
     assert_eq!(got, created);
+    let disabled = c
+        .stream_task_logs(api::StreamTaskLogsRequest {
+            name: "round-trip".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(disabled.code(), Code::Unimplemented);
     let list = c
         .list_tasks(api::ListTasksRequest::default())
         .await
